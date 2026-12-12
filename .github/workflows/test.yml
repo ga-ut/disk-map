@@ -1,0 +1,14 @@
+name: macOS tests
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install duckdb ripgrep
+      - run: make test
+      - run: swift test
+      - run: make gui
+      - run: make dist

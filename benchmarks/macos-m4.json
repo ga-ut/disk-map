@@ -1,0 +1,157 @@
+{
+  "date": "2026-12-08",
+  "cpu": "Apple M4",
+  "ram_gib": 24,
+  "macos": "27.2.1",
+  "swift": "6.4.2",
+  "duckdb": "2.0.1",
+  "ripgrep": "15.1.0",
+  "fixture": {
+    "mode": "fixture",
+    "entries": [
+      24125,
+      24125,
+      24125
+    ],
+    "unreadable": [
+      0,
+      0,
+      0
+    ],
+    "full": {
+      "n": 3,
+      "median_ms": 54.72,
+      "min_ms": 54.53,
+      "max_ms": 55.2
+    },
+    "full_runs_ms": [
+      55.2,
+      54.53,
+      54.72
+    ],
+    "peak_rss_bytes": 59342848,
+    "big": {
+      "n": 7,
+      "median_ms": 37.5,
+      "min_ms": 36.55,
+      "max_ms": 40.9
+    },
+    "partial": {
+      "n": 7,
+      "median_ms": 43.97,
+      "min_ms": 42.9,
+      "max_ms": 44.32
+    },
+    "locate": {
+      "n": 7,
+      "median_ms": 34.91,
+      "min_ms": 34.41,
+      "max_ms": 36.33
+    },
+    "find": {
+      "n": 7,
+      "median_ms": 27.32,
+      "min_ms": 26.85,
+      "max_ms": 29.9
+    },
+    "matched": 120
+  },
+  "home": {
+    "mode": "home",
+    "entries": [
+      6596704,
+      6596804,
+      6596595
+    ],
+    "unreadable": [
+      505,
+      504,
+      504
+    ],
+    "full": {
+      "n": 3,
+      "median_ms": 65395.56,
+      "min_ms": 57843.38,
+      "max_ms": 106731.37
+    },
+    "full_runs_ms": [
+      106731.37,
+      65395.56,
+      57843.38
+    ],
+    "peak_rss_bytes": 1371602944,
+    "big": {
+      "n": 7,
+      "median_ms": 79.76,
+      "min_ms": 77.12,
+      "max_ms": 83.71
+    },
+    "locate": {
+      "n": 7,
+      "median_ms": 107.3,
+      "min_ms": 103.48,
+      "max_ms": 119.04
+    }
+  },
+  "partial": {
+    "mode": "home-partial",
+    "subtree_entries": 14,
+    "index_bytes": 131427336,
+    "partial": {
+      "n": 7,
+      "median_ms": 1699.55,
+      "min_ms": 1634.66,
+      "max_ms": 1789.59
+    }
+  },
+  "baseline": {
+    "mode": "fixture",
+    "entries": [
+      24125,
+      24125,
+      24125
+    ],
+    "unreadable": [
+      0,
+      0,
+      0
+    ],
+    "full": {
+      "n": 3,
+      "median_ms": 56.45,
+      "min_ms": 54.82,
+      "max_ms": 1057.06
+    },
+    "full_runs_ms": [
+      1057.06,
+      56.45,
+      54.82
+    ],
+    "peak_rss_bytes": 59228160,
+    "big": {
+      "n": 7,
+      "median_ms": 36.63,
+      "min_ms": 36.31,
+      "max_ms": 36.93
+    },
+    "partial": {
+      "n": 7,
+      "median_ms": 40.51,
+      "min_ms": 39.58,
+      "max_ms": 41.39
+    },
+    "locate": {
+      "n": 7,
+      "median_ms": 35.08,
+      "min_ms": 34.41,
+      "max_ms": 35.29
+    },
+    "find": {
+      "n": 7,
+      "median_ms": 27.49,
+      "min_ms": 26.33,
+      "max_ms": 28.46
+    },
+    "matched": 120
+  }
+}

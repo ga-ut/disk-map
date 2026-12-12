@@ -1,0 +1,223 @@
+import SwiftUI
+import FSQScan
+
+@main
+struct DiskMapApp: App {
+    @StateObject private var explorer = Explorer()
+    var body: some Scene {
+        Window("Gaut Disk Map", id: "map") {
+            ExplorerView(explorer: explorer)
+                .onAppear(perform: explorer.launch)
+        }
+        .defaultSize(width: 1060, height: 690)
+        .commands {
+            CommandGroup(after: .newItem) {
+                Button("폴더 열기…", action: explorer.choose).keyboardShortcut("o")
+                Button("선택 항목 또는 현재 폴더 갱신", action: explorer.rescan).keyboardShortcut("r")
+                    .disabled(explorer.snapshot == nil || explorer.scanning != nil)
+                Button("상위 폴더", action: explorer.up).keyboardShortcut(.upArrow, modifiers: .command)
+                    .disabled(!explorer.canGoUp)
+            }
+        }
+    }
+}
+
+struct ExplorerView: View {
+    @ObservedObject var explorer: Explorer
+    @State private var library = false
+    @State private var changes = false
+    @State private var showEvents = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if let data = explorer.snapshot {
+                browser(data)
+                if let target = explorer.scanning {
+                    HStack(spacing: 14) {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(target.path).lineLimit(1).truncationMode(.head)
+                                .foregroundStyle(.secondary)
+                            scanProgress
+                        }
+                        Button("취소", action: explorer.cancel)
+                    }.font(.caption).padding(.horizontal, 14).padding(.vertical, 8)
+                }
+            } else if let folder = explorer.scanning {
+                Spacer()
+                Text(folder.path == "/" ? "시동 디스크 스캔 중" : "“\(folder.lastPathComponent)” 스캔 중").font(.title3).padding(.top, 12)
+                scanProgress.frame(maxWidth: 440).padding(.vertical, 12)
+                if folder.path == "/" { Text("시스템 볼륨의 보조 마운트와 다른 디스크는 제외합니다.").font(.caption) }
+                Button("취소", action: explorer.cancel).padding(.top, 6)
+                Spacer()
+            } else {
+                Spacer()
+                Image(systemName: "rectangle.3.group.fill").font(.system(size: 48))
+                    .foregroundStyle(Color.teal)
+                Text("폴더의 용량 지도").font(.system(size: 30, weight: .semibold)).padding(.top, 8)
+                Text("폴더를 선택하면 큰 파일과 하위 폴더가 면적으로 표시됩니다.")
+                    .foregroundStyle(.secondary).padding(.vertical, 4)
+                Button("폴더 선택…", action: explorer.choose)
+                    .buttonStyle(.borderedProminent).controlSize(.large).padding(.top, 12)
+                Spacer()
+            }
+        }
+        .frame(minWidth: 740, minHeight: 470)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .toolbar {
+            ToolbarItemGroup {
+                Button { library = true } label: { Label("저장된 색인", systemImage: "externaldrive") }
+                    .help("저장된 색인 관리")
+                Button { showEvents = false; changes = true } label: {
+                    Label("용량 변화", systemImage: explorer.changes.isEmpty ? "chart.bar" : "chart.bar.fill")
+                }.disabled(explorer.snapshot == nil).help("이전 색인과 비교하고 변경된 항목 확인")
+                Button(action: explorer.choose) { Label("폴더 열기", systemImage: "folder.badge.plus") }
+                    .help("폴더 열기 (⌘O)")
+                Button(action: explorer.rescan) { Label("색인 갱신", systemImage: "arrow.clockwise") }
+                    .disabled(explorer.snapshot == nil || explorer.scanning != nil).help("선택 항목 또는 현재 폴더 갱신 (⌘R)")
+            }
+        }
+        .sheet(isPresented: $library) {
+            IndexLibraryView(directory: explorer.directory, active: explorer.index, busy: explorer.scanning != nil) { url in
+                library = false
+                explorer.start(url, independent: true)
+            }
+        }
+        .sheet(isPresented: $changes) {
+            if let data = explorer.snapshot { ChangeView(data: data, explorer: explorer, pending: showEvents) }
+        }
+        .alert("저장한 색인을 사용할 수 없습니다", isPresented: Binding(
+            get: { explorer.rebuild != nil }, set: { if !$0 { explorer.rebuild = nil } }),
+            presenting: explorer.rebuild) { store in
+                Button("전체 색인 다시 만들기") { explorer.rebuildIndex(store) }
+                Button("취소", role: .cancel) { explorer.rebuild = nil }
+            } message: { store in
+                Text("기존 지도는 그대로 열어 둡니다. 계속하려면 다음 폴더를 다시 스캔하세요.\n" + store.root)
+            }
+        .alert("스캔할 수 없습니다", isPresented: Binding(get: { explorer.failure != nil }, set: { if !$0 { explorer.failure = nil } })) {
+            Button("확인") { explorer.failure = nil }
+        } message: { Text(explorer.failure ?? "") }
+    }
+
+    private var scanProgress: some View {
+        let detail = explorer.scanDetail
+        return VStack(alignment: .leading, spacing: 6) {
+            ProgressView(value: detail?.fraction, total: 1.0)
+                .progressViewStyle(.linear)
+                .accessibilityLabel("전체 색인 진행률")
+            TimelineView(.periodic(from: .now, by: 1)) { clock in
+                Text(detail?.label(at: clock.date) ?? (explorer.openingIndex ? "저장한 색인 확인 중" : "색인 갱신 준비 중"))
+                    .monospacedDigit()
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func browser(_ data: DiskSnapshot) -> some View {
+        let dir = 0
+        let path = data.path
+        let rows = data.children[dir]
+        let size = data.total
+        let affected = explorer.changes.affectedChildren(of: path)
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 12) {
+                Button(action: explorer.up) { Image(systemName: "arrow.up") }
+                    .disabled(!explorer.canGoUp).help("상위 폴더").accessibilityLabel("상위 폴더")
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(URL(fileURLWithPath: path).lastPathComponent.isEmpty ? "/" : URL(fileURLWithPath: path).lastPathComponent)
+                        .font(.system(size: 25, weight: .semibold)).lineLimit(1)
+                    Text(path).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.head)
+                }
+                Spacer()
+                if !affected.isEmpty || explorer.changes.pending[path] != nil || explorer.changes.uncertain {
+                    Button { showEvents = true; changes = true } label: {
+                        Label("변경 감지", systemImage: "circle.fill").font(.caption).foregroundStyle(.orange)
+                    }.help("변경된 항목 확인")
+                }
+                VStack(alignment: .trailing, spacing: 3) {
+                    Text(byteText(size)).font(.system(size: 24, weight: .medium)).monospacedDigit()
+                    HStack(spacing: 6) {
+                        Text("폴더 \(data.folders.formatted())개")
+                        Text("파일 \(data.files.formatted())개")
+                    }.font(.caption).foregroundStyle(.secondary)
+                }
+            }.padding(16)
+            Divider()
+            HStack(spacing: 0) {
+                ZStack {
+                    MapView(snapshot: data, dir: dir, explorer: explorer)
+                    if size == 0 {
+                        Text("표시할 할당 용량이 없습니다").foregroundStyle(.white)
+                    }
+                }
+                Divider()
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack { Text("용량순").fontWeight(.semibold); Spacer(); Text("\(rows.count.formatted())개").foregroundStyle(.secondary) }
+                        .padding(12)
+                    Divider()
+                    List(rows, id: \.self, selection: $explorer.selected) { id in
+                        let e = data.entries[id]
+                        HStack(spacing: 7) {
+                            Image(systemName: e.kind == kindDir ? "folder.fill" : (e.kind == kindLink ? "link" : "doc"))
+                                .foregroundStyle(e.kind == kindDir ? Color.teal : Color.secondary)
+                            if affected.contains(e.name) {
+                                Circle().fill(Color.orange).frame(width: 6, height: 6).help("색인 후 변경 감지")
+                                    .accessibilityLabel("변경 감지")
+                            }
+                            Text(verbatim: e.name).lineLimit(1).truncationMode(.middle)
+                            Spacer(minLength: 3)
+                            Text(byteText(data.size(id))).font(.caption).monospacedDigit()
+                            if e.kind == kindDir {
+                                Button { explorer.enter(id) } label: { Image(systemName: "chevron.right") }
+                                    .buttonStyle(.borderless).help("이 폴더로 이동").accessibilityLabel("\(e.name) 폴더로 이동")
+                            }
+                        }.tag(id)
+                        .contextMenu {
+                            Button(e.kind == kindDir ? "이 폴더와 하위 항목 갱신" : "이 파일 갱신") { explorer.refreshItem(e.path) }
+                                .disabled(explorer.scanning != nil)
+                        }
+                    }.listStyle(.plain)
+                    Divider()
+                    detail(data)
+                }.frame(width: 278)
+            }
+            Divider()
+            HStack {
+                Text("면적 = 할당 용량").fontWeight(.medium)
+                Text("·").foregroundStyle(.secondary)
+                Text("두 번 클릭해 폴더 탐색").foregroundStyle(.secondary)
+                Spacer()
+                if explorer.index?.root == "/" { Text("시동 디스크 · 별도 마운트 제외").foregroundStyle(.secondary) }
+                if data.errors > 0 {
+                    Text("전체 읽기 오류 \(data.errors)건").foregroundStyle(.orange)
+                        .help(data.details.unknownErrors > 0 ? "이전 버전에서 기록한 오류는 전체 갱신 후 다시 집계됩니다." : "전체 색인에 남아 있는 읽기 오류")
+                }
+                Text(explorer.status).lineLimit(1)
+                Button("용량 변화") { showEvents = false; changes = true }.buttonStyle(.link)
+                Text("이 폴더 확인 " + time(data.details.scanned)).lineLimit(1)
+                    .help("마지막 전체 스캔 " + time(data.details.full) + "\n최근 갱신 " + (data.details.scope ?? "이전 버전") + " · " + time(data.lastIndexUpdate))
+            }.font(.caption).padding(.horizontal, 14).padding(.vertical, 8)
+        }
+    }
+
+    private func time(_ date: Date?) -> String {
+        date?.formatted(date: .abbreviated, time: .standard) ?? "기록 없음"
+    }
+
+    private func detail(_ data: DiskSnapshot) -> some View {
+        let id = explorer.selected.flatMap { data.entries.indices.contains($0) ? $0 : nil }
+        let path = id.map { data.entries[$0].path } ?? data.path
+        return VStack(alignment: .leading, spacing: 7) {
+            Text(id == nil ? "현재 폴더" : "선택한 항목").font(.caption).foregroundStyle(.secondary)
+            Text(path).font(.callout).lineLimit(2).truncationMode(.middle).textSelection(.enabled)
+            if let id { Text(byteText(data.size(id))).font(.caption).monospacedDigit() }
+            HStack {
+                if let id, data.entries[id].kind == kindDir {
+                    Button("폴더 탐색") { explorer.enter(id) }
+                }
+                Button("Finder에서 보기", action: explorer.reveal)
+            }
+            Button(id == nil ? "현재 폴더 갱신" : "선택 항목 갱신", action: explorer.rescan)
+                .disabled(explorer.scanning != nil)
+        }.padding(12)
+    }
+}
