@@ -25,8 +25,11 @@ struct DiskMapApp: App {
 struct ExplorerView: View {
     @ObservedObject var explorer: Explorer
     @State private var library = false
-    @State private var changes = false
-    @State private var showEvents = false
+    private enum ChangeTab: String, Identifiable {
+        case comparison, events
+        var id: String { rawValue }
+    }
+    @State private var changes: ChangeTab?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -67,7 +70,7 @@ struct ExplorerView: View {
             ToolbarItemGroup {
                 Button { library = true } label: { Label("저장된 색인", systemImage: "externaldrive") }
                     .help("저장된 색인 관리")
-                Button { showEvents = false; changes = true } label: {
+                Button { changes = .comparison } label: {
                     Label("용량 변화", systemImage: explorer.changes.isEmpty ? "chart.bar" : "chart.bar.fill")
                 }.disabled(explorer.snapshot == nil).help("이전 색인과 비교하고 변경된 항목 확인")
                 Button(action: explorer.choose) { Label("폴더 열기", systemImage: "folder.badge.plus") }
@@ -82,8 +85,8 @@ struct ExplorerView: View {
                 explorer.start(url, independent: true)
             }
         }
-        .sheet(isPresented: $changes) {
-            if let data = explorer.snapshot { ChangeView(data: data, explorer: explorer, pending: showEvents) }
+        .sheet(item: $changes) { tab in
+            if let data = explorer.snapshot { ChangeView(data: data, explorer: explorer, pending: tab == .events) }
         }
         .alert("저장한 색인을 사용할 수 없습니다", isPresented: Binding(
             get: { explorer.rebuild != nil }, set: { if !$0 { explorer.rebuild = nil } }),
@@ -129,7 +132,7 @@ struct ExplorerView: View {
                 }
                 Spacer()
                 if !affected.isEmpty || explorer.changes.pending[path] != nil || explorer.changes.uncertain {
-                    Button { showEvents = true; changes = true } label: {
+                    Button { changes = .events } label: {
                         Label("변경 감지", systemImage: "circle.fill").font(.caption).foregroundStyle(.orange)
                     }.help("변경된 항목 확인")
                 }
@@ -192,7 +195,7 @@ struct ExplorerView: View {
                         .help(data.details.unknownErrors > 0 ? "이전 버전에서 기록한 오류는 전체 갱신 후 다시 집계됩니다." : "전체 색인에 남아 있는 읽기 오류")
                 }
                 Text(explorer.status).lineLimit(1)
-                Button("용량 변화") { showEvents = false; changes = true }.buttonStyle(.link)
+                Button("용량 변화") { changes = .comparison }.buttonStyle(.link)
                 Text("이 폴더 확인 " + time(data.details.scanned)).lineLimit(1)
                     .help("마지막 전체 스캔 " + time(data.details.full) + "\n최근 갱신 " + (data.details.scope ?? "이전 버전") + " · " + time(data.lastIndexUpdate))
             }.font(.caption).padding(.horizontal, 14).padding(.vertical, 8)
