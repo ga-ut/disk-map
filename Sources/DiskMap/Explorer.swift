@@ -244,7 +244,12 @@ final class Explorer: ObservableObject {
                     if error is IndexUnavailable && !force && !automatic { self.rebuild = store }
                     else {
                         if self.index?.url == store.url { self.readAttempts.record(error, scope: path) }
-                        if !automatic { self.failure = error.localizedDescription }
+                        let restricted = (error as? ReadFailure).map {
+                            !$0.issues.isEmpty && $0.issues.allSatisfy { ReadReason($0.code) == .permission }
+                        } ?? false
+                        if restricted && self.index?.url == store.url {
+                            self.status = "접근 제한 · 이전 색인 유지"
+                        } else if !automatic { self.failure = error.localizedDescription }
                     }
                     if automatic {
                         self.automaticJob = nil

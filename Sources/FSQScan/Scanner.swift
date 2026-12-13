@@ -99,7 +99,7 @@ package struct ScanProgress {
 ///   whole-disk index never holds millions of entries in memory — that would evict the kernel's metadata
 ///   cache on a busy machine and make the scan itself slower.
 package func scan(_ roots: [String], threads: Int = 8, keepEntries: Bool = true, excluding directory: String? = nil,
-          skippingDirectories: Set<String> = [], entryLimit: Int? = nil, onProgress: ((Int) -> Void)? = nil,
+          skippingDirectories: Set<String> = [], blockedDirectories: [String:Int32] = [:], entryLimit: Int? = nil, onProgress: ((Int) -> Void)? = nil,
           onScanProgress: ((ScanProgress) -> Void)? = nil,
           readLinkCounts: Bool = false, readIdentities: Bool = false, isCancelled: (() -> Bool)? = nil,
           onFiles: ((_ dirPath: String, _ files: ArraySlice<Entry>) -> Void)? = nil) -> ScanResult {
@@ -185,9 +185,10 @@ package func scan(_ roots: [String], threads: Int = 8, keepEntries: Bool = true,
             var reportedEntries = 0
             batch.removeAll(keepingCapacity: true)
             let skipNames = exclusions[dpath]
-            let fd = open(dpath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+            let blocked = blockedDirectories.isEmpty ? nil : blockedDirectories[dpath]
+            let fd = blocked == nil ? open(dpath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW) : -1
             if fd < 0 {
-                let code = errno
+                let code = blocked ?? errno
                 foundIssues.append(ScanIssue(path: dpath, code: code)); failedDirectories.insert(dpath)
             } else {
                 while isCancelled?() != true {

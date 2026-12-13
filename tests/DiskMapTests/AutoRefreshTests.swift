@@ -95,6 +95,31 @@ final class AutoRefreshTests: XCTestCase {
         XCTAssertFalse(scan([index.root], threads:2, entryLimit:20).exceededLimit)
     }
 
+    func testRepeatedDeniedAncestorSkipsAutomaticTargetButAllowsLegacySchema() throws {
+        let f = try makeFixture()
+        defer { f.clean() }
+        let index = try DiskIndex(root:f.root,directory:f.cache)
+        try index.refresh(index.root)
+        let blocked = index.root + "/alpha"
+        let db = try Database(index.url,write:true)
+        try db.exec("CREATE TABLE IF NOT EXISTS denied_paths(path TEXT PRIMARY KEY, attempts INTEGER)")
+        let q = try Statement(db,"INSERT INTO denied_paths VALUES(?,2)")
+        try q.bind(1,blocked); try q.run()
+        XCTAssertNil(try AutoRefreshQueue.target(blocked + "/old",in:index))
+        try db.exec("DROP TABLE denied_paths")
+        XCTAssertEqual(try AutoRefreshQueue.target(blocked + "/old",in:index),blocked)
+    }
+
+    func testScannerUsesBlockedDirectoryCodeWithoutOpeningIt() throws {
+        let f = try makeFixture()
+        defer { f.clean() }
+        let blocked = f.root.appendingPathComponent("alpha").path
+        let result = scan([f.root.path],threads:2,blockedDirectories:[blocked:EACCES])
+        XCTAssertTrue(result.unreadableDirectories.contains(blocked))
+        XCTAssertTrue(result.issues.contains(ScanIssue(path:blocked,code:EACCES)))
+        XCTAssertFalse(result.entries.contains { result.path($0).hasPrefix(blocked + "/") })
+    }
+
     private func makeFixture() throws -> Fixture {
         let fm = FileManager.default
         let base = fm.temporaryDirectory.appendingPathComponent("AutoRefreshTests-\(UUID().uuidString)")

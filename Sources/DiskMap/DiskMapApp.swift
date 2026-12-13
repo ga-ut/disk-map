@@ -215,9 +215,12 @@ struct ExplorerView: View {
                 .progressViewStyle(.linear)
                 .accessibilityLabel("전체 색인 진행률")
             TimelineView(.periodic(from: .now, by: 1)) { clock in
-                Text(detail?.label(at: clock.date) ?? (explorer.openingIndex ? "저장한 색인 확인 중" : "색인 갱신 준비 중"))
-                    .monospacedDigit()
-                    .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(detail?.label(at: clock.date) ?? (explorer.openingIndex ? "저장한 색인 확인 중" : "색인 갱신 준비 중"))
+                    if let secondary = detail?.detail(at: clock.date) {
+                        Text(secondary).font(.caption).foregroundStyle(.secondary)
+                    }
+                }.monospacedDigit().fixedSize(horizontal: false, vertical: true)
             }
         }.frame(maxWidth: .infinity, alignment: .leading)
     }

@@ -22,7 +22,7 @@ struct MapHistory {
     private let previous: GrowthSample
     private let priorCoverage: GrowthCoverage
     private let priorAncestors: [String: Int64]
-    private let hadBaseline: Bool
+    let hadBaseline: Bool
     private let unknownErrors: Int64
     static let nestedLimit = 256
 
@@ -55,7 +55,7 @@ struct MapHistory {
         priorAncestors = try GrowthSample.ancestors(db, store: store, scope: scope)
     }
 
-    func finish(_ store: DiskIndex, issues: [ScanIssue], now: Date = Date()) throws {
+    func finish(_ store: DiskIndex, issues: [ScanIssue], retainedChecks: [String:Int64] = [:], now: Date = Date()) throws {
         let full = scope == root
         let id = try store.node(scope, in: db)
         if full {
@@ -71,6 +71,12 @@ struct MapHistory {
         if id != nil {
             let date = try Statement(db, "INSERT INTO checked VALUES(?,?)")
             try date.bind(1, scope); date.bind(2, Int64(now.timeIntervalSince1970 * 1000)); try date.run()
+        }
+        if !retainedChecks.isEmpty {
+            let date = try Statement(db,"INSERT OR REPLACE INTO checked VALUES(?,?)")
+            for (path,ms) in retainedChecks {
+                try date.bind(1,path); date.bind(2,ms); try date.run()
+            }
         }
         try ReadIssueStore.insert(issues, in:db)
         let stamp = try Statement(db, "UPDATE state SET updated=?, errors=?+(SELECT count(*) FROM read_errors)")
@@ -240,12 +246,28 @@ struct MapDetails {
             try loadHistory(db, path: path)
         }
         let lookup = try Statement(db, "SELECT ms FROM checked WHERE path=?")
+        var held: Statement?
+        if try Statement(db,"SELECT 1 FROM sqlite_master WHERE type='table' AND name='read_errors'").next() {
+            let hasRetention = try Statement(db,"SELECT 1 FROM sqlite_master WHERE type='table' AND name='retained_paths'").next()
+            held = try Statement(db, hasRetention
+                ? "SELECT COALESCE((SELECT checked_ms FROM retained_paths WHERE path=?1),0) WHERE EXISTS(SELECT 1 FROM read_errors WHERE path=?1)"
+                : "SELECT 0 FROM read_errors WHERE path=?1 LIMIT 1")
+        }
         var cursor = path
-        while DiskIndex.contained(cursor, in: root) {
-            lookup.reset(); try lookup.bind(1, cursor)
+        var found = false
+        while DiskIndex.contained(cursor, in:root) {
+            if !found, let held {
+                held.reset(); try held.bind(1,cursor)
+                if try held.next() {
+                    if held.int(0) > 0 { scanned = Date(timeIntervalSince1970:Double(held.int(0)) / 1000) }
+                    found = true
+                }
+            }
+            lookup.reset(); try lookup.bind(1,cursor)
             if try lookup.next() {
-                let stamp = Date(timeIntervalSince1970: Double(lookup.int(0)) / 1000)
-                if scanned == nil { scanned = stamp }
+                let ms = lookup.int(0)
+                let stamp = ms > 0 ? Date(timeIntervalSince1970:Double(ms) / 1000) : nil
+                if !found { scanned = stamp; found = true }
                 if cursor == root { full = stamp }
             }
             if cursor == root || cursor == "/" { break }
@@ -297,7 +319,7 @@ struct MapDetails {
             SELECT old.path, current.bytes-old.bytes,\(statuses)
             FROM map_history old JOIN map_history current ON current.path=old.path AND current.day=?
             \(marked ? joins : "")
-            WHERE old.day=? AND current.bytes!=old.bytes
+            WHERE old.day=? AND (current.bytes!=old.bytes \(marked ? "OR past.status IS NOT recent.status" : ""))
             ORDER BY abs(current.bytes-old.bytes) DESC,length(old.path) DESC,old.path
             """)
         for days in [1, 7, 30] {

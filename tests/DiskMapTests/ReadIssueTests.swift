@@ -71,20 +71,22 @@ final class ReadIssueTests: XCTestCase {
         try store.refresh(store.root)
         let first = try store.page(a)
         try block(a + "/nested")
+        let blockedScope = a + "/nested"
         var attempts = ReadAttempts()
-        XCTAssertThrowsError(try store.refresh(a)) { error in
+        XCTAssertThrowsError(try store.refresh(blockedScope)) { error in
             XCTAssertTrue(error.localizedDescription.contains("접근 제한"))
-            attempts.record(error,scope:self.a)
+            attempts.record(error,scope:blockedScope)
         }
-        XCTAssertEqual(attempts.issues.map(\.path),[a + "/nested"])
+        XCTAssertEqual(attempts.issues.map(\.path),[blockedScope])
         XCTAssertEqual(try store.page(a).total,first.total)
         XCTAssertTrue(try ReadIssueStore.problems(store).isEmpty)
         let retry = try XCTUnwrap(ReadIssueStore.problems(store,attempts:attempts.issues).first)
         XCTAssertLessThan(retry.id,0)
         attempts.clear(scope:b)
         XCTAssertEqual(attempts.issues.count,1)
-        try allow(a + "/nested")
+        try allow(blockedScope)
         let target = try XCTUnwrap(retry.retryPath)
+        XCTAssertEqual(target,blockedScope)
         try store.refresh(target)
         attempts.clear(scope:target)
         XCTAssertTrue(attempts.issues.isEmpty)

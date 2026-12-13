@@ -1,0 +1,384 @@
+{
+  "developer": {
+    "full": {
+      "actualDuration": 21.868698,
+      "entries": 2183802,
+      "new": {
+        "coverage": 173,
+        "mae": 1.217093,
+        "p90": 2.038238,
+        "pairedCoverage": 173,
+        "stale": 2,
+        "stalePercent": 1.156069
+      },
+      "samples": 252,
+      "v06": {
+        "coverage": 173,
+        "mae": 93.233191,
+        "p90": 196.083996,
+        "pairedCoverage": 173,
+        "stale": 8,
+        "stalePercent": 4.624277
+      },
+      "withinRange": 166
+    },
+    "pairs": [
+      {
+        "full": {
+          "actualDuration": 22.090568,
+          "entries": 727934,
+          "new": {
+            "coverage": 6,
+            "mae": 0.39746,
+            "p90": 0.508988,
+            "pairedCoverage": 6,
+            "stale": 2,
+            "stalePercent": 33.333333
+          },
+          "samples": 85,
+          "v06": {
+            "coverage": 6,
+            "mae": 0.643958,
+            "p90": 0.815181,
+            "pairedCoverage": 6,
+            "stale": 2,
+            "stalePercent": 33.333333
+          },
+          "withinRange": 1
+        },
+        "run": 1,
+        "scope": {
+          "actualDuration": 3.632957,
+          "entries": 410221,
+          "new": {
+            "coverage": 11,
+            "mae": 0.052326,
+            "p90": 0.099133,
+            "pairedCoverage": 11,
+            "stale": 0,
+            "stalePercent": 0
+          },
+          "samples": 11,
+          "v06": {
+            "coverage": 11,
+            "mae": 0.189523,
+            "p90": 0.232997,
+            "pairedCoverage": 11,
+            "stale": 1,
+            "stalePercent": 9.090909
+          },
+          "withinRange": 10
+        }
+      },
+      {
+        "full": {
+          "actualDuration": 20.962135,
+          "entries": 727934,
+          "new": {
+            "coverage": 80,
+            "mae": 1.809626,
+            "p90": 2.03824,
+            "pairedCoverage": 80,
+            "stale": 0,
+            "stalePercent": 0
+          },
+          "samples": 80,
+          "v06": {
+            "coverage": 80,
+            "mae": 53.705838,
+            "p90": 85.969126,
+            "pairedCoverage": 80,
+            "stale": 3,
+            "stalePercent": 3.75
+          },
+          "withinRange": 78
+        },
+        "run": 2,
+        "scope": {
+          "actualDuration": 3.706583,
+          "entries": 410221,
+          "new": {
+            "coverage": 11,
+            "mae": 0.073422,
+            "p90": 0.07798,
+            "pairedCoverage": 11,
+            "stale": 0,
+            "stalePercent": 0
+          },
+          "samples": 11,
+          "v06": {
+            "coverage": 11,
+            "mae": 0.199106,
+            "p90": 0.243229,
+            "pairedCoverage": 11,
+            "stale": 0,
+            "stalePercent": 0
+          },
+          "withinRange": 10
+        }
+      },
+      {
+        "full": {
+          "actualDuration": 22.553392,
+          "entries": 727934,
+          "new": {
+            "coverage": 87,
+            "mae": 0.728761,
+            "p90": 0.847258,
+            "pairedCoverage": 87,
+            "stale": 0,
+            "stalePercent": 0
+          },
+          "samples": 87,
+          "v06": {
+            "coverage": 87,
+            "mae": 135.965647,
+            "p90": 460.419666,
+            "pairedCoverage": 87,
+            "stale": 3,
+            "stalePercent": 3.448276
+          },
+          "withinRange": 87
+        },
+        "run": 3,
+        "scope": {
+          "actualDuration": 3.6825,
+          "entries": 410221,
+          "new": {
+            "coverage": 11,
+            "mae": 0.009686,
+            "p90": 0.01411,
+            "pairedCoverage": 11,
+            "stale": 0,
+            "stalePercent": 0
+          },
+          "samples": 11,
+          "v06": {
+            "coverage": 11,
+            "mae": 0.140756,
+            "p90": 0.177311,
+            "pairedCoverage": 11,
+            "stale": 0,
+            "stalePercent": 0
+          },
+          "withinRange": 11
+        }
+      }
+    ],
+    "runs": 3,
+    "scope": {
+      "actualDuration": 3.674014,
+      "entries": 1230663,
+      "new": {
+        "coverage": 33,
+        "mae": 0.045144,
+        "p90": 0.093822,
+        "pairedCoverage": 33,
+        "stale": 0,
+        "stalePercent": 0
+      },
+      "samples": 33,
+      "v06": {
+        "coverage": 33,
+        "mae": 0.176462,
+        "p90": 0.243229,
+        "pairedCoverage": 33,
+        "stale": 1,
+        "stalePercent": 3.030303
+      },
+      "withinRange": 31
+    },
+    "version": "paired-v0.6"
+  },
+  "projects": {
+    "full": {
+      "actualDuration": 8.792057,
+      "entries": 4761618,
+      "new": {
+        "coverage": 77,
+        "mae": 0.29894,
+        "p90": 0.699586,
+        "pairedCoverage": 77,
+        "stale": 3,
+        "stalePercent": 3.896104
+      },
+      "samples": 95,
+      "v06": {
+        "coverage": 77,
+        "mae": 1.002649,
+        "p90": 1.511265,
+        "pairedCoverage": 77,
+        "stale": 14,
+        "stalePercent": 18.181818
+      },
+      "withinRange": 66
+    },
+    "pairs": [
+      {
+        "full": {
+          "actualDuration": 9.085898,
+          "entries": 1587206,
+          "new": {
+            "coverage": 15,
+            "mae": 0.743928,
+            "p90": 0.913925,
+            "pairedCoverage": 15,
+            "stale": 3,
+            "stalePercent": 20
+          },
+          "samples": 33,
+          "v06": {
+            "coverage": 15,
+            "mae": 1.455133,
+            "p90": 1.828495,
+            "pairedCoverage": 15,
+            "stale": 6,
+            "stalePercent": 40
+          },
+          "withinRange": 4
+        },
+        "run": 1,
+        "scope": {
+          "actualDuration": 1.963008,
+          "entries": 369557,
+          "new": {
+            "coverage": 1,
+            "mae": 0.06894,
+            "p90": 0.06894,
+            "pairedCoverage": 1,
+            "stale": 0,
+            "stalePercent": 0
+          },
+          "samples": 4,
+          "v06": {
+            "coverage": 1,
+            "mae": 0.1003,
+            "p90": 0.1003,
+            "pairedCoverage": 1,
+            "stale": 0,
+            "stalePercent": 0
+          },
+          "withinRange": 0
+        }
+      },
+      {
+        "full": {
+          "actualDuration": 8.541015,
+          "entries": 1587206,
+          "new": {
+            "coverage": 31,
+            "mae": 0.251766,
+            "p90": 0.486418,
+            "pairedCoverage": 31,
+            "stale": 0,
+            "stalePercent": 0
+          },
+          "samples": 31,
+          "v06": {
+            "coverage": 31,
+            "mae": 0.952435,
+            "p90": 1.500473,
+            "pairedCoverage": 31,
+            "stale": 5,
+            "stalePercent": 16.129032
+          },
+          "withinRange": 31
+        },
+        "run": 2,
+        "scope": {
+          "actualDuration": 1.98599,
+          "entries": 369557,
+          "new": {
+            "coverage": 0,
+            "mae": null,
+            "p90": null,
+            "pairedCoverage": 0,
+            "stale": 0,
+            "stalePercent": null
+          },
+          "samples": 4,
+          "v06": {
+            "coverage": 0,
+            "mae": null,
+            "p90": null,
+            "pairedCoverage": 0,
+            "stale": 0,
+            "stalePercent": null
+          },
+          "withinRange": 0
+        }
+      },
+      {
+        "full": {
+          "actualDuration": 8.749258,
+          "entries": 1587206,
+          "new": {
+            "coverage": 31,
+            "mae": 0.130797,
+            "p90": 0.265145,
+            "pairedCoverage": 31,
+            "stale": 0,
+            "stalePercent": 0
+          },
+          "samples": 31,
+          "v06": {
+            "coverage": 31,
+            "mae": 0.83392,
+            "p90": 1.45229,
+            "pairedCoverage": 31,
+            "stale": 3,
+            "stalePercent": 9.677419
+          },
+          "withinRange": 31
+        },
+        "run": 3,
+        "scope": {
+          "actualDuration": 2.033725,
+          "entries": 369557,
+          "new": {
+            "coverage": 1,
+            "mae": 0.032918,
+            "p90": 0.032918,
+            "pairedCoverage": 1,
+            "stale": 0,
+            "stalePercent": 0
+          },
+          "samples": 5,
+          "v06": {
+            "coverage": 1,
+            "mae": 0.145688,
+            "p90": 0.145688,
+            "pairedCoverage": 1,
+            "stale": 1,
+            "stalePercent": 100
+          },
+          "withinRange": 1
+        }
+      }
+    ],
+    "runs": 3,
+    "scope": {
+      "actualDuration": 1.994241,
+      "entries": 1108671,
+      "new": {
+        "coverage": 2,
+        "mae": 0.050929,
+        "p90": 0.06894,
+        "pairedCoverage": 2,
+        "stale": 0,
+        "stalePercent": 0
+      },
+      "samples": 13,
+      "v06": {
+        "coverage": 2,
+        "mae": 0.122994,
+        "p90": 0.145688,
+        "pairedCoverage": 2,
+        "stale": 1,
+        "stalePercent": 50
+      },
+      "withinRange": 1
+    },
+    "version": "paired-v0.6"
+  }
+}

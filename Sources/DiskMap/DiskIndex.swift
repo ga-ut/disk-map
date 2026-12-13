@@ -106,6 +106,11 @@ struct DiskIndex {
         catch { if path != root { throw IndexUnavailable() }; throw error }
         let cancellation = DatabaseCancellation(db, cancelled)
         defer { cancellation.stop() }
+        var completed: RefreshProgress?
+        var deniedSelection: String?
+        defer {
+            if let deniedSelection, !cancelled() { try? ReadRetention.noteDenial(db,path:deniedSelection) }
+        }
         try db.transaction(write: true) {
             try db.exec("""
             CREATE TABLE IF NOT EXISTS state(updated REAL, errors INTEGER);
@@ -122,6 +127,8 @@ struct DiskIndex {
             var excluded = root == "/" ? StartupScan.exclusions() : []
             excluded.insert(directory.path)
             if excluded.contains(where: { Self.contained(path, in: $0) }) { throw IndexError("스캔에서 제외된 경로입니다.") }
+            let retention = try ReadRetention(db,scope:path,automatic:automatic)
+            if automatic, retention.blocked[path] != nil { return }
             // A cached ancestor may since have been replaced by a symlink or moved.
             if path != root {
                 var ancestor = parentDir(path)
@@ -129,6 +136,7 @@ struct DiskIndex {
                     var s = stat()
                     guard lstat(ancestor, &s) == 0 else {
                         let code = errno
+                        if ReadReason(code) == .permission { deniedSelection = ancestor }
                         throw ReadFailure(scope:path, issues:[ScanIssue(path:ancestor, code:code)])
                     }
                     guard s.st_mode & S_IFMT == S_IFDIR else {
@@ -159,6 +167,7 @@ struct DiskIndex {
             if !exists {
                 let code = errno
                 if code != ENOENT || path == root {
+                    if ReadReason(code) == .permission { deniedSelection = path }
                     throw ReadFailure(scope:path, issues:[ScanIssue(path:path, code:code)])
                 }
             }
@@ -171,13 +180,13 @@ struct DiskIndex {
                 onlyChild = try !sibling.next()
             }
             let bulk = path == root || onlyChild
-            let timing = try RefreshProgress(db, bulk: bulk, report: scanProgress)
+            let timing = try RefreshProgress(db, bulk: bulk, oldCount: cachedEntries.map(Int.init), scope:path, report: scanProgress)
             var tree: ScanResult?
             if exists && st.st_mode & S_IFMT == S_IFDIR {
                 let baseline = cachedEntries.map(Int.init) ?? (path == "/" ? Self.approximateRootEntries() : nil)
                 var projection = FrontierEstimate()
                 let scanResult = scan([path], threads:automatic ? 2 : 8, skippingDirectories: excluded,
-                                      entryLimit:automatic ? AutoRefreshQueue.entryLimit : nil,
+                                      blockedDirectories:retention.blocked, entryLimit:automatic ? AutoRefreshQueue.entryLimit : nil,
                                       onProgress: { progress("항목 " + $0.formatted() + "개 확인") },
                                       onScanProgress: { update in
                     guard !cancelled() else { return }
@@ -191,7 +200,10 @@ struct DiskIndex {
                 if cancelled() { throw CancellationError() }
                 if scanResult.exceededLimit { throw IndexError("자동 갱신 범위를 초과했습니다. 직접 갱신해 주세요.") }
                 guard !scanResult.dirs.isEmpty, !scanResult.unreadableDirectories.contains(path),
-                      path == root || scanResult.errors == 0 else {
+                      path == root || scanResult.issues.allSatisfy({ $0.path != path && ReadReason($0.code) == .permission }) else {
+                    if scanResult.issues.contains(where: { $0.path == path && ReadReason($0.code) == .permission }) {
+                        deniedSelection = path
+                    }
                     throw ReadFailure(scope:path, issues:scanResult.issues)
                 }
                 tree = scanResult
@@ -216,6 +228,7 @@ struct DiskIndex {
             } else if let old {
                 try writer.remove(old, parent: parent)
             }
+            timing.inserting()
             // Root id is stable for readers and saved paths.
             if let tree {
                 let total = tree.entries.count + 1
@@ -236,10 +249,13 @@ struct DiskIndex {
             }
             if bulk {
                 progress("검색용 색인 구성 중")
-                timing.phase("검색용 색인 구성 중", remaining: 0.4)
+                timing.search(links:writer.links.count)
                 try db.exec("CREATE UNIQUE INDEX by_name ON node(parent,name); CREATE INDEX identity ON node(dev,ino) WHERE ino!=0")
             }
-            if !writer.links.isEmpty { timing.phase("하드 링크 용량 확인 중", remaining: 0.09) }
+            let checks = try retention.apply(to:writer, store:self, issues:tree?.issues ?? [],
+                                             hadBaseline:history.hadBaseline, cancelled:cancelled,
+                                             progress:timing.retaining)
+            timing.links(writer.links.count)
             if path != root {
                 let stamp = try Statement(db, "UPDATE project_activity SET modified=max(modified,?) WHERE path=?")
                 let newest = writer.latestModification ?? (exists ? Int64(st.st_mtimespec.tv_sec) : Int64(Date().timeIntervalSince1970))
@@ -250,13 +266,15 @@ struct DiskIndex {
                     ancestor = parentDir(ancestor)
                 }
             }
-            try writer.settleLinks(root: root, recheck: !bulk, cancelled: cancelled)
-            try history.finish(self, issues: tree?.issues ?? [])
-            try timing.learn(db)
+            try writer.settleLinks(root: root, recheck: !bulk, cancelled: cancelled, progress:timing.linking)
+            timing.history()
+            try history.finish(self, issues: tree?.issues ?? [], retainedChecks:checks)
             progress("변경 사항 적용 중")
-            timing.phase("변경 사항 적용 중 · 데이터베이스 커밋 중", remaining: 0.035)
+            try timing.committing(db)
+            completed = timing
             if cancelled() { throw CancellationError() }
         }
+        completed?.committed(db)
         scanProgress?(IndexProgress(text: "색인 완료", fraction: 1))
     }
 
@@ -275,14 +293,15 @@ struct DiskIndex {
     }
 }
 
-private struct Identity: Hashable { let dev: Int64; let ino: Int64 }
+struct Identity: Hashable { let dev: Int64; let ino: Int64 }
 
-private final class IndexWriter {
+final class IndexWriter {
     let db: Database
     let insertNode: Statement
     let adjustParents: Statement
     var links = Set<Identity>()
     var observedSizes = [Identity: Int64]()
+    var heldLinks = Set<Int64>()
 
     init(_ db: Database) throws {
         self.db = db
@@ -300,16 +319,17 @@ private final class IndexWriter {
     }
 
     func add(parent: Int64, name: String, kind: UInt8, bytes: Int64, files: Int64, folders: Int64,
-             device: Int32 = 0, inode: UInt64 = 0, linked: Bool = false) throws -> Int64 {
+             device: Int32 = 0, inode: UInt64 = 0, linked: Bool = false, cachedRaw: Int64? = nil) throws -> Int64 {
         let dev = Int64(device), ino = Int64(bitPattern: inode)
         insertNode.bind(1, parent); try insertNode.bind(2, name); insertNode.bind(3, Int64(kind))
         insertNode.bind(4, bytes); insertNode.bind(5, files); insertNode.bind(6, folders)
-        insertNode.bind(7, kind == kindDir ? 0 : bytes); insertNode.bind(8, dev); insertNode.bind(9, ino)
+        insertNode.bind(7, cachedRaw ?? (kind == kindDir ? 0 : bytes)); insertNode.bind(8, dev); insertNode.bind(9, ino)
         insertNode.bind(10, linked ? 1 : 0); try insertNode.run()
         if ino != 0 && (linked || (!links.isEmpty && links.contains(Identity(dev: dev, ino: ino)))) {
             let identity = Identity(dev: dev, ino: ino)
             links.insert(identity)
-            observedSizes[identity] = bytes
+            if cachedRaw == nil { observedSizes[identity] = bytes }
+            else { heldLinks.insert(sqlite3_last_insert_rowid(db.handle)) }
         }
         return sqlite3_last_insert_rowid(db.handle)
     }
@@ -381,7 +401,7 @@ private final class IndexWriter {
         }
     }
 
-    func settleLinks(root: String, recheck: Bool, cancelled: () -> Bool) throws {
+    func settleLinks(root: String, recheck: Bool, cancelled: () -> Bool, progress: (Int) -> Void) throws {
         guard !links.isEmpty else { return }
         let matches = try Statement(db, "SELECT id,parent,name,raw,bytes FROM node WHERE dev=? AND ino=? AND ino!=0")
         let getParent = try Statement(db, "SELECT parent,name FROM node WHERE id=?")
@@ -401,7 +421,12 @@ private final class IndexWriter {
             paths[id] = value
             return value
         }
-        for identity in links {
+        var lastReport = ProcessInfo.processInfo.systemUptime
+        for (offset,identity) in links.enumerated() {
+            if offset > 0, offset.isMultiple(of:256), ProcessInfo.processInfo.systemUptime - lastReport >= 0.4 {
+                progress(offset)
+                lastReport = ProcessInfo.processInfo.systemUptime
+            }
             if cancelled() { throw CancellationError() }
             matches.reset(); matches.bind(1, identity.dev); matches.bind(2, identity.ino)
             var rows: [(id: Int64, parent: Int64, name: String, raw: Int64, bytes: Int64)] = []
@@ -411,6 +436,7 @@ private final class IndexWriter {
                 var live = rows
                 live.removeAll(keepingCapacity: true)
                 for row in rows {
+                    if heldLinks.contains(row.id) { live.append(row); continue }
                     let filePath = joinPath(try path(row.parent), row.name)
                     var info = stat()
                     if lstat(filePath, &info) == 0 {
@@ -419,6 +445,9 @@ private final class IndexWriter {
                             live.append(row)
                             continue
                         }
+                    } else if errno == EPERM || errno == EACCES {
+                        live.append(row)
+                        continue
                     } else if errno != ENOENT && errno != ENOTDIR {
                         throw IndexError("하드 링크를 확인할 수 없어 기존 색인을 유지했습니다.")
                     }

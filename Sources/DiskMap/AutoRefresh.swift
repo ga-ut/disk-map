@@ -38,6 +38,16 @@ struct AutoRefreshQueue {
         guard changed != index.root, DiskIndex.contained(changed,in:index.root) else { return nil }
         let db = try Database(index.url, write:false)
         return try db.transaction(write:false) {
+            if try Statement(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='denied_paths'").next() {
+                let blocked = try Statement(db, "SELECT 1 FROM denied_paths WHERE path=? AND attempts>=2")
+                var candidate = changed
+                while DiskIndex.contained(candidate, in:index.root) {
+                    blocked.reset(); try blocked.bind(1,candidate)
+                    if try blocked.next() { return nil }
+                    if candidate == index.root { break }
+                    candidate = parentDir(candidate)
+                }
+            }
             let count = try Statement(db, "SELECT files+folders FROM node WHERE id=?")
             func bounded(_ path: String) throws -> Bool {
                 guard path != index.root, let id = try index.node(path,in:db) else { return false }
