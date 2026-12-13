@@ -2,18 +2,18 @@
 
 ## 다운로드 검증
 
-[Releases](https://github.com/ga-ut/fsq/releases)에서 ZIP과 같은 이름의 `.sha256` 파일을 받습니다.
+[Releases](https://github.com/ga-ut/disk-map/releases)에서 ZIP과 같은 이름의 `.sha256` 파일을 받습니다.
 두 파일이 있는 폴더에서 버전에 맞게 다음 명령을 실행합니다. 자동화 도입 후 배포된 버전은 GitHub CLI로 빌드 출처도 확인할 수 있습니다.
 
 ```sh
 file=Gaut-Disk-Map-0.3.1-macOS-arm64.zip
 shasum -a 256 -c "$file.sha256"
-gh attestation verify "$file" --repo ga-ut/fsq --signer-workflow ga-ut/fsq/.github/workflows/release.yml
+gh attestation verify "$file" --repo ga-ut/disk-map --signer-workflow ga-ut/disk-map/.github/workflows/release.yml
 ```
 
 ## 관리자가 새 버전을 배포할 때
 
-1. 아래 환경 설정을 마치고 [Release Gaut Disk Map](https://github.com/ga-ut/fsq/actions/workflows/release.yml)의 **Run workflow**에서 `main`을 선택합니다. 기본 실행은 빌드와 ZIP 검증까지 진행합니다. `sign`을 선택하면 Developer ID 서명까지 확인합니다. `notarize`를 선택하면 실제 Apple 공증과 Gatekeeper 검사까지 수행합니다. 수동 실행은 태그와 릴리스를 만들지 않습니다. 인증서를 교체할 때마다 이 절차로 확인하세요.
+1. 아래 환경 설정을 마치고 [Release Gaut Disk Map](https://github.com/ga-ut/disk-map/actions/workflows/release.yml)의 **Run workflow**에서 `main`을 선택합니다. 기본 실행은 빌드와 ZIP 검증까지 진행합니다. `sign`을 선택하면 Developer ID 서명까지 확인합니다. `notarize`를 선택하면 실제 Apple 공증과 Gatekeeper 검사까지 수행합니다. 수동 실행은 태그와 릴리스를 만들지 않습니다. 인증서를 교체할 때마다 이 절차로 확인하세요.
 2. `main`의 테스트와 변경 사항을 확인합니다. 버전은 현재 공개된 버전보다 높아야 합니다. 예를 들어 다음 명령으로 원격 `main`의 최신 커밋에 새 태그 하나를 올립니다.
 
 ```sh
@@ -22,7 +22,7 @@ git tag v0.3.1 origin/main
 git push origin refs/tags/v0.3.1
 ```
 
-3. [Actions](https://github.com/ga-ut/fsq/actions)에서 요청과 배포 두 실행을 확인합니다. 배포가 끝날 때까지 `main`을 변경하지 마세요. 버전은 `vMAJOR.MINOR.PATCH` 형식이며 각 값의 상한은 9999, 99, 99입니다. 선행 0과 시험판 접미사는 허용하지 않습니다. 앱 빌드 번호는 `major × 10000 + minor × 100 + patch`입니다.
+3. [Actions](https://github.com/ga-ut/disk-map/actions)에서 요청과 배포 두 실행을 확인합니다. 배포가 끝날 때까지 `main`을 변경하지 마세요. 버전은 `vMAJOR.MINOR.PATCH` 형식이며 각 값의 상한은 9999, 99, 99입니다. 선행 0과 시험판 접미사는 허용하지 않습니다. 앱 빌드 번호는 `major × 10000 + minor × 100 + patch`입니다.
 
 ## 최초 설정과 키 교체
 

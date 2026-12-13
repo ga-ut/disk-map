@@ -28,6 +28,12 @@ dist:
 package:
 	packaging/build.sh
 
-.PHONY: gui
+.PHONY: gui dev test-gui
 gui:
 	packaging/gui.sh
+
+dev:
+	@bash packaging/dev.sh
+
+test-gui:
+	FSQ_GUI_ONLY=1 swift test

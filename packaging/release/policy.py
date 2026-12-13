@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from check_bundle import BundleError, parse_tag
 
 
-REPOSITORY = "ga-ut/fsq"
+REPOSITORY = "ga-ut/disk-map"
 API = f"repos/{REPOSITORY}"
 
 

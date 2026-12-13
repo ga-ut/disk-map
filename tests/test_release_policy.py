@@ -13,7 +13,7 @@ import policy  # noqa: E402
 
 
 SHA = "a" * 40
-REPO = {"id": 1234, "full_name": "ga-ut/fsq"}
+REPO = {"id": 1234, "full_name": "ga-ut/disk-map"}
 
 
 def workflow_run(tag="v1.2.3", **overrides):
@@ -22,7 +22,7 @@ def workflow_run(tag="v1.2.3", **overrides):
         "name": "Disk Map release request",
         "event": "push",
         "conclusion": "success",
-        "head_repository": {"id": 1234, "full_name": "ga-ut/fsq"},
+        "head_repository": {"id": 1234, "full_name": "ga-ut/disk-map"},
         "head_sha": SHA,
         "head_branch": tag,
     }
@@ -33,7 +33,7 @@ def workflow_run(tag="v1.2.3", **overrides):
 def base_env(event="workflow_run"):
     return {
         "GITHUB_EVENT_NAME": event,
-        "GITHUB_REPOSITORY": "ga-ut/fsq",
+        "GITHUB_REPOSITORY": "ga-ut/disk-map",
         "GITHUB_REF": "refs/heads/main",
         "GITHUB_SHA": SHA,
     }
@@ -48,15 +48,15 @@ class FakeGitHub:
 
     def __call__(self, path, *args):
         self.calls.append((path, args))
-        if path == "repos/ga-ut/fsq/commits/main":
+        if path == "repos/ga-ut/disk-map/commits/main":
             return json.dumps({"sha": self.main_sha})
-        if path == "repos/ga-ut/fsq/git/ref/tags/v1.2.3":
+        if path == "repos/ga-ut/disk-map/git/ref/tags/v1.2.3":
             if self.annotated:
                 return json.dumps({"object": {"type": "tag", "sha": "t" * 40}})
             return json.dumps({"object": {"type": "commit", "sha": SHA}})
-        if path == f"repos/ga-ut/fsq/git/tags/{'t' * 40}":
+        if path == f"repos/ga-ut/disk-map/git/tags/{'t' * 40}":
             return json.dumps({"object": {"type": "commit", "sha": SHA}})
-        if path == "repos/ga-ut/fsq/releases":
+        if path == "repos/ga-ut/disk-map/releases":
             return "".join(f"{tag}\t{str(draft).lower()}\t{str(pre).lower()}\n" for tag, draft, pre in self.releases)
         raise AssertionError(f"unexpected API request: {path} {args}")
 
@@ -70,7 +70,7 @@ class ReleasePolicyTests(unittest.TestCase):
     def test_resolves_annotated_tag_and_checks_current_main(self):
         api = FakeGitHub(annotated=True)
         self.assertTrue(policy.evaluate(base_env(), workflow_run(), api)["publish"])
-        self.assertIn((f"repos/ga-ut/fsq/git/tags/{'t' * 40}", ()), api.calls)
+        self.assertIn((f"repos/ga-ut/disk-map/git/tags/{'t' * 40}", ()), api.calls)
         api = FakeGitHub(main_sha="b" * 40)
         with self.assertRaisesRegex(policy.PolicyError, "current live main"):
             policy.evaluate(base_env(), workflow_run(), api)

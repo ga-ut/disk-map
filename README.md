@@ -2,7 +2,7 @@
 
 A native macOS treemap for exploring disk usage. Open a saved map, double-click to navigate, and refresh only the files or folders you choose. Includes the Swift `gaut-fsq` CLI and MCP server.
 
-[**Download for Apple Silicon**](https://github.com/ga-ut/fsq/releases/latest) · [Release notes](https://github.com/ga-ut/fsq/releases) · [MIT license](LICENSE)
+[**Download for Apple Silicon**](https://github.com/ga-ut/disk-map/releases/latest) · [Release notes](https://github.com/ga-ut/disk-map/releases) · [MIT license](LICENSE)
 
 **macOS 13 이상 · Apple Silicon · 한국어 UI**
 
@@ -26,17 +26,25 @@ ZIP을 풀고 **Gaut Disk Map.app**을 응용 프로그램 폴더에 옮겨 여�
 - **측정 범위** · 면적은 할당 용량에 비례합니다. 하드 링크는 한 번 집계하며 심볼릭 링크를 따라가지 않습니다. 시동 디스크를 열면 별도 마운트와 `/System/Volumes`, `/dev`를 건너뜁니다. 다른 디스크는 직접 선택해 스캔하세요. 접근할 수 없는 경로와 APFS 공유 블록, 스냅샷 때문에 전체 디스크 사용량이나 삭제 시 확보되는 공간과 차이가 날 수 있습니다.
 - **로컬 데이터** · GUI는 경로, 파일 크기, 식별자, 비교 결과 등을 `~/Library/Caches/com.ga-ut.fsq.diskmap/`에 저장합니다. 마지막으로 본 위치는 앱 설정에 남습니다. 파일 내용을 외부로 전송하지 않습니다. macOS가 캐시를 정리하면 재생성이 필요할 수 있습니다.
 
-## GUI 소스 빌드
+## GUI 개발과 빌드
 
 macOS와 Swift 5.10 이상이 필요합니다. GUI 빌드에는 Xcode 명령줄 도구와 macOS SDK를 사용합니다.
 
 ```sh
-git clone https://github.com/ga-ut/fsq.git
-cd fsq
-make gui
+git clone https://github.com/ga-ut/disk-map.git
+cd disk-map
+make dev
 ```
 
-빌드 결과는 `dist/`의 ZIP입니다. 기본 로컬 빌드는 임시 서명을 사용합니다. Apple 공증을 받은 배포본은 GitHub Releases에서 받을 수 있습니다. [릴리스 자동화 및 다운로드 검증](docs/releases.md)에서 배포 절차를 확인하세요.
+개발판은 기본으로 이 저장소의 `Sources` 폴더를 엽니다. 설정과 색인은 배포판과 분리됩니다. ⌘Q로 닫고 코드를 수정한 뒤 `make dev`를 다시 실행하면 변경된 부분을 빌드합니다. GUI 개발에는 Homebrew와 DuckDB가 필요 없습니다.
+
+| 작업 | 명령 |
+| --- | --- |
+| 특정 폴더로 개발판 실행 | `make dev FOLDER="$HOME/Downloads"` |
+| GUI 테스트만 실행 | `make test-gui` |
+| 로컬 배포용 ZIP 만들기 | `make gui` |
+
+`make gui`는 `dist/`에 임시 서명한 앱을 ZIP으로 저장합니다. Apple 공증을 받은 배포본은 GitHub Releases에서 받을 수 있습니다. [릴리스 자동화 및 다운로드 검증](docs/releases.md)에서 배포 절차를 확인하세요.
 
 ## Gaut fsq CLI 및 MCP
 
@@ -68,8 +76,8 @@ tar -xzf fsq-v0.1.0-macos-arm64.tar.gz
 macOS 13 이상, Swift 5.10 이상, DuckDB C 라이브러리와 ripgrep이 필요합니다. 아래 스크립트는 Homebrew에서 빠진 의존성을 설치하고 소스를 릴리스 모드로 빌드합니다.
 
 ```sh
-git clone https://github.com/ga-ut/fsq.git
-cd fsq
+git clone https://github.com/ga-ut/disk-map.git
+cd disk-map
 ./install.sh
 ~/.local/bin/gaut-fsq --version
 ```

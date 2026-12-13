@@ -28,7 +28,7 @@ concurrency:
 jobs:
   policy:
     if: >-
-      github.repository == 'ga-ut/fsq' && github.ref == 'refs/heads/main' &&
+      github.repository == 'ga-ut/disk-map' && github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' ||
       (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_repository.id == github.event.repository.id &&

@@ -77,7 +77,7 @@ class PublishScriptTests(unittest.TestCase):
             "GH_STATE": str(self.state),
             "GITHUB_EVENT_NAME": "workflow_run",
             "GITHUB_REF": "refs/heads/main",
-            "GITHUB_REPOSITORY": "ga-ut/fsq",
+            "GITHUB_REPOSITORY": "ga-ut/disk-map",
             "GITHUB_STEP_SUMMARY": str(self.summary),
             "TAG": TAG,
             "FILENAME": FILENAME,
@@ -95,7 +95,7 @@ class PublishScriptTests(unittest.TestCase):
         result = self.run_publish()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.state.read_text(), "published")
-        self.assertIn("Published https://github.com/ga-ut/fsq/releases/tag/v1.2.3", self.summary.read_text())
+        self.assertIn("Published https://github.com/ga-ut/disk-map/releases/tag/v1.2.3", self.summary.read_text())
         calls = self.log.read_text()
         self.assertIn("release create v1.2.3", calls)
         self.assertIn("--method PATCH", calls)

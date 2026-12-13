@@ -2,7 +2,7 @@
 # Only a successful tag request can publish. No personal GitHub tokens.
 set -euo pipefail
 [[ "$GITHUB_EVENT_NAME" == workflow_run && "$GITHUB_REF" == refs/heads/main ]] || exit 1
-[[ "$GITHUB_REPOSITORY" == ga-ut/fsq && "$FILENAME" == "Gaut-Disk-Map-${TAG#v}-macOS-arm64.zip" ]] || exit 1
+[[ "$GITHUB_REPOSITORY" == ga-ut/disk-map && "$FILENAME" == "Gaut-Disk-Map-${TAG#v}-macOS-arm64.zip" ]] || exit 1
 cd "$RUNNER_TEMP/in"
 sha256sum "$FILENAME" > "$FILENAME.sha256"
 [[ "$(cut -d ' ' -f1 "$FILENAME.sha256")" == "$EXPECTED_SHA" ]] || exit 1
