@@ -11,6 +11,10 @@ on:
         default: v0.3.1
         required: true
         type: string
+      sign:
+        description: Check Developer ID signing without submitting to Apple
+        default: false
+        type: boolean
       notarize:
         description: Also sign and submit to Apple (no publication)
         default: false
@@ -159,6 +163,7 @@ jobs:
 
   notarize:
     needs: [policy, sign]
+    if: github.event_name == 'workflow_run' || inputs.notarize
     environment: macos-notarization
     permissions:
       contents: read

@@ -117,7 +117,8 @@ def evaluate(env: dict[str, str], event: dict, api=_api) -> dict[str, object]:
         except (BundleError, TypeError) as exc:
             raise PolicyError(f"invalid rehearsal tag: {tag!r}") from exc
         notarize = _bool_input(inputs.get("notarize"), "notarize", False)
-        return {"tag": tag, "sign": notarize, "publish": False}
+        sign = _bool_input(inputs.get("sign"), "sign", False)
+        return {"tag": tag, "sign": sign or notarize, "publish": False}
 
     if event_name != "workflow_run":
         raise PolicyError("only workflow_run and workflow_dispatch events are accepted")

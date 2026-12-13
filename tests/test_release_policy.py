@@ -103,6 +103,9 @@ class ReleasePolicyTests(unittest.TestCase):
         event = {"inputs": {}}
         self.assertEqual(policy.evaluate(base_env("workflow_dispatch"), event, FakeGitHub()),
                          {"tag": "v0.0.1", "sign": False, "publish": False})
+        event = {"inputs": {"tag": "v2.3.4", "sign": "true", "notarize": "false"}}
+        self.assertEqual(policy.evaluate(base_env("workflow_dispatch"), event, FakeGitHub()),
+                         {"tag": "v2.3.4", "sign": True, "publish": False})
         event = {"inputs": {"tag": "v2.3.4", "notarize": "true"}}
         self.assertEqual(policy.evaluate(base_env("workflow_dispatch"), event, FakeGitHub()),
                          {"tag": "v2.3.4", "sign": True, "publish": False})
