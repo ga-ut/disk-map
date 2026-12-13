@@ -36,7 +36,7 @@ cd fsq
 make gui
 ```
 
-빌드 결과는 `dist/`의 ZIP입니다. 기본 로컬 빌드는 임시 서명을 사용합니다. Apple 공증을 받은 배포본은 GitHub Releases에서 받을 수 있습니다.
+빌드 결과는 `dist/`의 ZIP입니다. 기본 로컬 빌드는 임시 서명을 사용합니다. Apple 공증을 받은 배포본은 GitHub Releases에서 받을 수 있습니다. [릴리스 자동화 및 다운로드 검증](docs/releases.md)에서 배포 절차를 확인하세요.
 
 ## Gaut fsq CLI 및 MCP
 

@@ -1,14 +1,21 @@
 name: macOS tests
-on: [push, pull_request]
+on:
+  push:
+    branches: ['**']
+  pull_request:
 permissions:
   contents: read
 jobs:
   test:
-    runs-on: macos-latest
+    runs-on: macos-26
+    timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 -IB -m unittest discover -s tests -p 'test_release_*.py'
       - run: brew install duckdb ripgrep
       - run: make test
       - run: swift test
-      - run: make gui
+      - run: tests/gui-package.sh
       - run: make dist

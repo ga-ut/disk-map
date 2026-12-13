@@ -3,3 +3,9 @@
 *.xcodeproj
 .DS_Store
 dist/
+__pycache__/
+*.p12
+*.p8
+*.key
+*.cer
+*.certSigningRequest
