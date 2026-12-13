@@ -14,7 +14,10 @@ final class CleanupSafetyTests: XCTestCase {
     }
 
     private func git(_ root: URL, _ args: String...) throws {
-        let result = try CleanupCommand.run("/usr/bin/git", ["-C", root.path, "-c", "core.hooksPath=/dev/null"] + args)
+        // The first Git invocation on a fresh hosted Mac may start developer
+        // tools. Allow extra time for fixture setup only.
+        let result = try CleanupCommand.run("/usr/bin/git", ["-C", root.path, "-c", "core.hooksPath=/dev/null"] + args,
+                                            timeout:args.first == "init" ? 20 : 5)
         XCTAssertEqual(result.status, 0)
     }
 

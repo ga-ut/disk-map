@@ -22,71 +22,13 @@ private extension CleanupRisk {
     }
 }
 
-@MainActor
-private final class CleanupModel: ObservableObject {
-    @Published var catalog: CleanupCatalog?
-    @Published var reviews: [String:CleanupReview] = [:]
-    @Published var issue: String?
-    @Published var progress: String?
-    private var job: Task<Void,Never>?
-
-    func load(_ store: DiskIndex, scope: String) async {
-        issue = nil
-        let read = Task.detached(priority:.userInitiated) {
-            try CleanupCatalog.load(store,scope:scope,cancelled:{ Task.isCancelled })
-        }
-        do {
-            let result = try await withTaskCancellationHandler(operation:{ try await read.value },onCancel:{ read.cancel() })
-            if !Task.isCancelled { catalog = result }
-        } catch {
-            if !Task.isCancelled { issue = error.localizedDescription }
-        }
-    }
-
-    func cancel() { job?.cancel(); job = nil; progress = nil }
-
-    func check(_ items: [CleanupItem], store: DiskIndex) {
-        guard progress == nil, !items.isEmpty else { return }
-        issue = nil; progress = "열린 파일 확인 중…"
-        for item in items { reviews.removeValue(forKey:item.id) }
-        job = Task.detached(priority:.utility) { [weak self] in
-            do {
-                let probe = try CleanupProbe.capture()
-                let sims = items.contains { $0.category == .simulator } ? (try? SimulatorState.devices()) ?? [:] : [:]
-                for (offset,item) in items.enumerated() {
-                    try Task.checkCancellation()
-                    await self?.update("검사 중  \(offset + 1) / \(items.count)  ·  \(item.entry.name)")
-                    let result: CleanupReview
-                    do { result = try CleanupReview.inspect(item,store:store,probe:probe,devices:sims) }
-                    catch { result = .init(assessment:.init(risk:.unknown,reason:error.localizedDescription)) }
-                    try Task.checkCancellation()
-                    await self?.record(result, for:item.id)
-                }
-                await self?.update(nil)
-            } catch {
-                if !Task.isCancelled { await self?.fail(items) }
-            }
-        }
-    }
-    private func record(_ result: CleanupReview, for path:String) {
-        if !Task.isCancelled { reviews[path] = result }
-    }
-    private func update(_ value:String?) { if !Task.isCancelled { progress = value } }
-    private func fail(_ items:[CleanupItem]) {
-        guard !Task.isCancelled else { return }
-        issue = "열린 파일 목록을 확인하지 못했습니다. 잠시 후 다시 검사하세요."
-        for item in items { reviews[item.id] = .init(assessment:.init(risk:.unknown,reason:issue!)) }
-        progress = nil
-    }
-}
-
 struct CleanupView: View {
     let store: DiskIndex
     let data: DiskSnapshot
     @ObservedObject var explorer: Explorer
     @ObservedObject var monitor: SpaceMonitor
     @Environment(\.dismiss) private var dismiss
-    @StateObject private var model = CleanupModel()
+    @ObservedObject var model: CleanupModel
     @State private var tab = 0
     @State private var group: CleanupKind?
     @State private var project: String?
@@ -97,6 +39,25 @@ struct CleanupView: View {
     @State private var changes = false
     @State private var readIssues = false
     @State private var selected: String?
+
+    private var working: Bool { explorer.busy || model.loading }
+    private var filter: CleanupFilter {
+        CleanupFilter(group:group, project:project, query:query, tab:tab)
+    }
+
+    private struct CleanupFilter: Equatable {
+        let group: CleanupKind?
+        let project: String?
+        let query: String
+        let tab: Int
+    }
+
+    private func matching(_ catalog: CleanupCatalog) -> [CleanupItem] {
+        catalog.items.filter { item in
+            (group == nil || group == item.category) && (project == nil || item.project == project) &&
+            (query.isEmpty || item.id.localizedCaseInsensitiveContains(query))
+        }
+    }
 
     var body: some View {
         VStack(spacing:0) {
@@ -131,11 +92,17 @@ struct CleanupView: View {
             }
             Divider()
             HStack {
-                if let progress = model.progress {
+                if explorer.movingToTrash {
+                    ProgressView().controlSize(.small)
+                    Text("다시 검사한 뒤 휴지통으로 이동 중…")
+                } else if explorer.scanning != nil || (model.loading && model.catalog != nil) {
+                    ProgressView().controlSize(.small)
+                    Text("변경된 항목을 색인에 반영하는 중…")
+                } else if let progress = model.progress {
                     ProgressView().controlSize(.small)
                     Text(progress).lineLimit(1)
                     Button("검사 취소") { model.cancel() }
-                } else if let issue = model.issue { Text(issue).foregroundStyle(.orange).lineLimit(2) }
+                } else if let issue = model.issue { Text(issue).foregroundStyle(.orange).lineLimit(2).help(issue) }
                 else if let catalog = model.catalog, tab != 2 {
                     Text("색인 갱신 \(catalog.updated.formatted(date:.abbreviated,time:.shortened))")
                         .help("최근 갱신 시각입니다. 부분 갱신 전의 다른 폴더 정보가 남아 있을 수 있습니다.")
@@ -146,27 +113,43 @@ struct CleanupView: View {
                 Spacer()
                 if data.path != "/", tab != 2,
                    model.catalog?.items.contains(where:{ $0.entry.inode == 0 && $0.category.buildOutput }) == true {
-                    Button("이 폴더 갱신") { dismiss(); explorer.refreshItem(data.path) }
+                    Button("이 폴더 갱신") { model.cancel(); explorer.refreshItem(data.path) }
                         .help("이전 색인에 없는 식별 정보를 얻기 위해 현재 폴더와 하위 항목만 다시 읽습니다.")
                         .disabled(explorer.busy || model.progress != nil)
                 }
-                Button("증가 원인") { changes = true }
+                if model.movedCount > 0 {
+                    Label("휴지통 이동 \(model.movedCount)개 · \(byteText(model.movedBytes))",systemImage:"checkmark.circle")
+                        .foregroundStyle(.teal).help("이 창에서 옮긴 항목의 색인 용량입니다. 디스크 상태에서 여유 공간을 확인하세요.")
+                }
+                Button("증가 원인") { changes = true }.disabled(working)
                 Button("닫기") { dismiss() }.keyboardShortcut(.cancelAction)
             }.font(.callout).padding(14)
         }
         .frame(width:860,height:596)
-        .task { monitor.sample(); await model.load(store,scope:data.path) }
-        .onDisappear { model.cancel() }
+        .task {
+            monitor.sample()
+            model.open(store,scope:data.path)
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds:10_000_000_000) } catch { return }
+                model.expire()
+            }
+        }
+        .onDisappear { model.close() }
+        .onChange(of:filter) { _ in
+            if tab == 0, !working, let catalog = model.catalog { model.focus(matching(catalog)) }
+        }
+        .onChange(of:model.movedCount) { _ in
+            selected = nil
+            monitor.sample()
+        }
         .sheet(isPresented:$changes) { ChangeView(data:data,explorer:explorer,pending:false) }
         .sheet(isPresented:$readIssues) { ReadIssueView(store:store, data:data, explorer:explorer) }
         .onChange(of:explorer.snapshot?.path) { next in if next != data.path { dismiss() } }
-        .onChange(of:explorer.scanning) { path in
-            if path != nil { model.cancel(); dismiss() }
-        }
+        .onChange(of:explorer.index?.url) { if $0 != store.url { dismiss() } }
         .alert("검토한 폴더를 휴지통으로 이동할까요?",isPresented:Binding(
             get:{ pending != nil },set:{ if !$0 { pending = nil } }),presenting:pending) { request in
                 Button("취소",role:.cancel) {}
-                Button("휴지통으로 이동",role:.destructive) { dismiss(); explorer.confirmTrash(request) }
+                Button("휴지통으로 이동",role:.destructive) { explorer.confirmTrash(request) }
             } message: { request in
                 Text(verbatim:request.entry.path + "\n\n하위 항목을 포함합니다. 사용 여부와 변경 사항을 다시 검사한 뒤 이동합니다. 휴지통은 비우지 않습니다.")
             }
@@ -194,10 +177,7 @@ struct CleanupView: View {
     }
 
     private func items(_ catalog: CleanupCatalog) -> some View {
-        let matches = catalog.items.filter { item in
-            (group == nil || group == item.category) && (project == nil || item.project == project) &&
-            (query.isEmpty || item.id.localizedCaseInsensitiveContains(query))
-        }
+        let matches = matching(catalog)
         let next = Array(matches.lazy.filter { model.reviews[$0.id] == nil }.prefix(10))
         let rows = candidates ? matches.filter { model.reviews[$0.id]?.permit != nil } : matches
         return HStack(spacing:0) {
@@ -214,20 +194,24 @@ struct CleanupView: View {
                 HStack {
                     Toggle("정리 후보만",isOn:$candidates).toggleStyle(.checkbox)
                     Text("\(rows.count.formatted())개").font(.caption).foregroundStyle(.secondary)
+                    if !model.restored.isEmpty {
+                        Text("최근 결과 \(model.restored.count)개").font(.caption).foregroundStyle(.secondary)
+                            .help("이 지도의 최근 검사 결과입니다. 정리 후보는 최대 10분간 유지하고, 이동 전에 다시 검사합니다.")
+                    }
                     Spacer()
                     if project != nil { Button("프로젝트 필터 해제") { project = nil } }
-                    Button(next.isEmpty ? (matches.isEmpty ? "검사할 항목 없음" : "검사 완료") : "큰 항목 \(next.count)개 검사") { model.check(next,store:store) }
-                        .disabled(next.isEmpty || model.progress != nil || explorer.busy)
+                    Button(next.isEmpty ? (matches.isEmpty ? "검사할 항목 없음" : "검사 완료") : "다음 \(next.count)개 검사") { model.check(next) }
+                        .disabled(next.isEmpty || model.progress != nil || working)
                 }.padding(11)
                 Divider()
                 if rows.isEmpty {
-                    Text(candidates ? "검사를 통과한 정리 후보가 없습니다." : "이 범위에 일치하는 항목이 없습니다.")
+                    Text(candidates ? (model.progress == nil ? "검사를 통과한 정리 후보가 없습니다." : "정리 후보를 확인하고 있습니다.") : "이 범위에 일치하는 항목이 없습니다.")
                         .foregroundStyle(.secondary).frame(maxWidth:.infinity,maxHeight:.infinity)
                 } else {
-                    List(rows) { item in itemRow(item) }.listStyle(.plain)
+                    List(rows) { item in itemRow(item) }.listStyle(.plain).buttonStyle(.borderless)
                 }
                 Divider()
-                Text("검사 시에만 사용 여부와 Git 상태 등을 확인합니다. 색인 용량은 실제 확보 용량과 다를 수 있습니다.")
+                Text("큰 항목 10개를 자동 검사합니다. 휴지통으로 이동하기 전에 사용 여부와 변경 사항을 다시 확인합니다.")
                     .font(.caption).foregroundStyle(.secondary).padding(10)
             }
         }
@@ -254,7 +238,10 @@ struct CleanupView: View {
         let expanded = selected == item.id
         return VStack(alignment:.leading,spacing:6) {
             HStack(spacing:10) {
-                Button { selected = expanded ? nil : item.id } label: {
+                Button {
+                    selected = expanded ? nil : item.id
+                    if !expanded, review == nil, !working { model.focus([item]) }
+                } label: {
                     HStack {
                         Image(systemName:expanded ? "chevron.down" : "chevron.right").font(.caption).frame(width:11)
                         VStack(alignment:.leading,spacing:3) {
@@ -270,8 +257,8 @@ struct CleanupView: View {
                         .help(status.reason)
                 }
                 Text(byteText(item.bytes)).monospacedDigit()
-                Button(review == nil ? "검사" : "재검사") { selected = item.id; model.check([item],store:store) }
-                    .disabled(model.progress != nil || explorer.busy)
+                Button(review == nil ? "검사" : "재검사") { selected = item.id; model.check([item]) }
+                    .disabled(working)
                 Button { dismiss(); explorer.locate(item.id) } label: { Image(systemName:"map") }
                     .help("지도에서 보기").accessibilityLabel("지도에서 보기")
             }
@@ -279,6 +266,10 @@ struct CleanupView: View {
                 VStack(alignment:.leading,spacing:6) {
                     Text(verbatim:item.id).font(.caption).textSelection(.enabled).fixedSize(horizontal:false,vertical:true)
                     if let review { Text(review.assessment.reason).foregroundStyle(review.assessment.risk.color) }
+                    if model.restored.contains(item.id) {
+                        Label("최근 검사 결과 · 이동 직전에 다시 확인합니다.",systemImage:"clock.arrow.circlepath")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     Text(item.category.impact).foregroundStyle(.secondary)
                     HStack {
                         if item.category.buildOutput {
@@ -287,12 +278,12 @@ struct CleanupView: View {
                         }
                         Spacer()
                         Button("Finder") { explorer.reveal(item.id) }
-                        Button("이 항목 갱신") { dismiss(); explorer.refreshItem(item.id) }.disabled(explorer.busy)
+                        Button("이 항목 갱신") { model.cancel(); explorer.refreshItem(item.id) }.disabled(working)
                         if let permit = review?.permit {
                             Button("휴지통으로 이동…") {
                                 do { pending = try TrashRequest(store:store,entry:item.entry,permit:permit) }
-                                catch { model.issue = error.localizedDescription }
-                            }.disabled(model.progress != nil || explorer.busy)
+                                catch { model.changed([item.id],index:store); model.issue = error.localizedDescription }
+                            }.disabled(working)
                         }
                     }
                 }.font(.callout).padding(10).background(Color.primary.opacity(0.045),in:RoundedRectangle(cornerRadius:6))
@@ -318,7 +309,7 @@ struct CleanupView: View {
             } else {
                 List(visible) { value in
                     projectRow(value, items:byProject[value.path] ?? [], related:groups[value.repository] ?? [], byProject:byProject)
-                }.listStyle(.plain)
+                }.listStyle(.plain).buttonStyle(.borderless)
             }
         }
     }

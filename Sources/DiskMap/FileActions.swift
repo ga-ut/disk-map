@@ -9,6 +9,7 @@ struct TrashRequest: Identifiable {
     let entry: MapEntry
     private let changed: timespec
     private let permit: CleanupPermit?
+    var reviewedItem: CleanupItem? { permit?.item }
 
     init(store: DiskIndex, entry: MapEntry, permit: CleanupPermit? = nil) throws {
         self.store = store
@@ -74,7 +75,7 @@ extension Explorer {
         } catch { failure = error.localizedDescription }
     }
 
-    func confirmTrash(_ request: TrashRequest) {
+    func confirmTrash(_ request: TrashRequest, move: (@Sendable (URL) throws -> Void)? = nil) {
         guard index?.url == request.store.url, scanning == nil, !movingToTrash else { return }
         movingToTrash = true
         Task {
@@ -82,17 +83,26 @@ extension Explorer {
                 let receipt = try await Task.detached(priority: .userInitiated) {
                     let folder = parentDir(request.entry.path)
                     let before = DiskSpace.sample(folder)
-                    try request.perform()
+                    if let move { try request.perform(move:move) }
+                    else { try request.perform() }
                     return SpaceReceipt(folder:folder, bytes:request.entry.bytes, before:before, after:DiskSpace.sample(folder))
                 }.value
                 lastMove = receipt
-                showingReceipt = true
+                if let item = request.reviewedItem {
+                    cleanup.moved(item,index:request.store)
+                } else {
+                    showingReceipt = true
+                }
                 movingToTrash = false
                 if selectedPath == request.entry.path { selected = nil }
                 if index?.url == request.store.url { refreshItem(request.entry.path) }
             } catch {
                 movingToTrash = false
-                failure = "휴지통으로 이동하지 못했습니다. " + error.localizedDescription
+                let message = "휴지통으로 이동하지 못했습니다. " + error.localizedDescription
+                if let item = request.reviewedItem, showingCleanup {
+                    cleanup.changed([item.id], index:request.store)
+                    cleanup.issue = message
+                } else { failure = message }
             }
         }
     }

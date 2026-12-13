@@ -58,6 +58,7 @@ final class Explorer: ObservableObject {
     @Published var movingToTrash = false { didSet { scheduleAutomaticRefresh() } }
     @Published var lastMove: SpaceReceipt?
     @Published var showingReceipt = false { didSet { scheduleAutomaticRefresh() } }
+    let cleanup = CleanupModel()
     @Published var showingCleanup = false { didSet { scheduleAutomaticRefresh() } }
 
     private struct Visit {
@@ -157,14 +158,17 @@ final class Explorer: ObservableObject {
         monitor = FolderMonitor(store, since: since) { [weak self] events, lost in
             guard let self, self.index?.url == store.url else { return }
             var next = self.changes
+            var touched = [String]()
             if let lost { next.overflow(lost) }
             for (path, id) in events {
                 if self.acknowledged.contains(where: { id <= $0.value && DiskIndex.contained(path, in: $0.key) }) { continue }
                 next.add(path, id: id)
+                touched.append(path)
                 if self.automaticRefreshEnabled && !next.uncertain {
                     self.autoQueue.add(path, root:store.root)
                 }
             }
+            self.cleanup.changed(touched,index:store,lost:lost != nil || (next.uncertain && !self.changes.uncertain))
             self.changes = next
             if next.uncertain {
                 self.automaticRefreshStatus = "변경 알림 누락 · 수동 갱신 필요"
@@ -223,7 +227,10 @@ final class Explorer: ObservableObject {
                             self.acknowledged = self.acknowledged.filter { $0.value >= started }
                         }
                     }
-                    if !reused { self.readAttempts.clear(scope: path) }
+                    if !reused {
+                        self.readAttempts.clear(scope: path)
+                        self.cleanup.indexChanged(path,index:store)
+                    }
                     let kind = automatic ? "자동" : "부분"
                     self.status = reused ? "저장한 색인" : path == store.root ? "전체 색인 완료" : kind + " 갱신 완료 · " + baseName(path)
                     self.show(opening ? (showPath ?? store.root) : self.destination)
@@ -241,7 +248,10 @@ final class Explorer: ObservableObject {
                         self.automaticJob = nil
                         return
                     }
-                    if error is IndexUnavailable && !force && !automatic { self.rebuild = store }
+                    if self.showingCleanup && !opening {
+                        self.cleanup.refreshFailed(path,message:error.localizedDescription)
+                        self.readAttempts.record(error,scope:path)
+                    } else if error is IndexUnavailable && !force && !automatic { self.rebuild = store }
                     else {
                         if self.index?.url == store.url { self.readAttempts.record(error, scope: path) }
                         let restricted = (error as? ReadFailure).map {

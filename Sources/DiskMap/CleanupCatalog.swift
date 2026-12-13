@@ -76,10 +76,101 @@ struct CleanupCatalog {
     let projects: [CleanupProject]
     let truncated: Bool
     let updated: Date
+    private(set) var source: (url: URL, scope: String)? = nil
     var groups: [(kind: CleanupKind, bytes: Int64, count: Int)] {
         Dictionary(grouping: items, by: \.category).map { (key, values) in
             (kind: key, bytes: values.reduce(Int64(0)) { $0 + $1.bytes }, count: values.count)
         }.sorted { $0.bytes == $1.bytes ? $0.kind.rawValue < $1.kind.rawValue : $0.bytes > $1.bytes }
+    }
+
+    // The catalog contains only outermost matches. A move debits each containing
+    // project once, including the parents of a nested Git repository.
+    func removing(_ item: CleanupItem, updated: Date = Date()) -> Self {
+        guard let current = items.first(where: { $0.id == item.id }),
+              current.entry.device == item.entry.device, current.entry.inode == item.entry.inode,
+              current.entry.kind == item.entry.kind else { return self }
+        let remaining = items.filter { !DiskIndex.contained($0.id, in: current.id) }
+        let removedBytes = max(0, current.bytes)
+        let adjusted = projects.compactMap { project -> CleanupProject? in
+            guard !DiskIndex.contained(project.path, in: current.id) else { return nil }
+            guard DiskIndex.contained(current.id, in: project.path) else { return project }
+            return CleanupProject(path:project.path, linked:project.linked,
+                                  bytes:project.bytes > removedBytes ? project.bytes - removedBytes : 0,
+                                  activity:max(project.activity ?? .distantPast, updated),
+                                  repository:project.repository)
+        }.sorted { $0.bytes == $1.bytes ? $0.id < $1.id : $0.bytes > $1.bytes }
+        return Self(items:remaining, projects:adjusted, truncated:truncated, updated:updated, source:source)
+    }
+
+    // Only patch a recognized build folder after an exact scoped refresh.
+    // A different identity for this folder is valid, but its old review is not.
+    // Return nil if the caller needs to rebuild the classification instead.
+    func refreshing(_ item: CleanupItem, in store: DiskIndex) throws -> Self? {
+        guard let source, source.url == store.url, DiskIndex.contained(item.id, in:source.scope),
+              !truncated, item.category.buildOutput, item.entry.kind == kindDir,
+              let position = items.firstIndex(where: { $0.id == item.id }),
+              items[position].project == item.project, items[position].category == item.category,
+              items[position].entry.inode == item.entry.inode,
+              items[position].entry.device == item.entry.device else { return nil }
+        let db = try Database(store.url, write:false)
+        return try db.transaction(write:false) {
+            let state = try Statement(db,"SELECT updated,path,scope FROM state,map_info LIMIT 1")
+            guard try state.next(), state.text(1) == store.root, state.text(2) == item.id,
+                  var id = try store.node(item.id,in:db) else { return nil }
+            let date = Date(timeIntervalSince1970:Double(state.int(0)))
+            let row = try Statement(db, """
+                SELECT parent,kind,bytes,files,dev,ino,
+                       (SELECT kind FROM node g WHERE g.parent=n.id AND g.name='.git')
+                FROM node n WHERE id=?
+                """)
+            var path = item.id, nearest: String?
+            var totals = [String:(Int64,Date?)]()
+            let activity = try Statement(db,"SELECT modified FROM project_activity WHERE path=?")
+            let knownProjects = Set(projects.map(\.path))
+            var replacements = items
+            while DiskIndex.contained(path,in:store.root) {
+                try Task.checkCancellation()
+                row.reset(); row.bind(1,id)
+                guard try row.next(), row.int(1) == Int64(kindDir) else { return nil }
+                let marker = row.int(6) == Int64(kindDir) || row.int(6) == Int64(kindFile)
+                // Refreshing only the item cannot add a new .git marker in its
+                // parent to SQLite. Do not reuse a relationship that changed.
+                var info = stat()
+                if lstat(joinPath(path,".git"),&info) == 0 {
+                    let kind = info.st_mode & S_IFMT
+                    guard (kind == S_IFDIR && row.int(6) == Int64(kindDir)) ||
+                          (kind == S_IFREG && row.int(6) == Int64(kindFile)) else { return nil }
+                } else if errno != ENOENT || marker { return nil }
+                let bytes = row.int(2)
+                if path == item.id {
+                    guard !marker, bytes > 0, Self.category(path,folder:true,bytes:bytes) == item.category else { return nil }
+                    let entry = MapEntry(name:baseName(path),path:path,kind:kindDir,bytes:bytes,
+                                         device:row.int(4),inode:row.int(5))
+                    replacements[position] = CleanupItem(entry:entry,category:item.category,project:item.project,files:row.int(3))
+                } else {
+                    if DiskIndex.contained(path,in:source.scope), knownProjects.contains(path) != marker { return nil }
+                    if marker {
+                        if nearest == nil { nearest = path }
+                        activity.reset(); try activity.bind(1,path)
+                        let stamp = try activity.next() ? Date(timeIntervalSince1970:Double(activity.int(0))) : nil
+                        totals[path] = (bytes,stamp)
+                    }
+                }
+                if path == store.root { break }
+                path = parentDir(path)
+                id = row.int(0)
+            }
+            guard id == 1, nearest == item.project else { return nil }
+            let adjusted = projects.map { project -> CleanupProject in
+                guard let (bytes,stamp) = totals[project.path] else { return project }
+                let latest = stamp.map { max(project.activity ?? .distantPast, $0) } ?? project.activity
+                return CleanupProject(path:project.path,linked:project.linked,bytes:bytes,
+                                      activity:latest,repository:project.repository)
+            }
+            return Self(items:replacements.sorted { $0.bytes == $1.bytes ? $0.id < $1.id : $0.bytes > $1.bytes },
+                        projects:adjusted.sorted { $0.bytes == $1.bytes ? $0.id < $1.id : $0.bytes > $1.bytes },
+                        truncated:truncated, updated:date, source:source)
+        }
     }
 
     static func category(_ path: String, folder: Bool, bytes: Int64) -> CleanupKind? {
@@ -143,7 +234,7 @@ struct CleanupCatalog {
         let watcher = DatabaseCancellation(db, cancelled)
         defer { watcher.stop() }
         return try db.transaction(write: false) {
-            guard try store.node(scope, in: db) != nil else { throw IndexUnavailable() }
+            guard let scopeID = try store.node(scope, in: db) else { throw IndexUnavailable() }
             let state = try Statement(db, "SELECT updated FROM state")
             guard try state.next() else { throw IndexUnavailable() }
             let date = Date(timeIntervalSince1970: Double(state.int(0)))
@@ -163,19 +254,43 @@ struct CleanupCatalog {
             func valid(_ name: String) -> Bool {
                 !name.isEmpty && name != "." && name != ".." && !name.contains("/")
             }
+            // The parent/name index can fetch small subtrees without reading every
+            // row on the volume. Keep the sequential pass for large scopes.
+            let size = try Statement(db, "SELECT files+folders, (SELECT files+folders FROM node WHERE id=1) FROM node WHERE id=?")
+            size.bind(1,scopeID)
+            guard try size.next() else { throw IndexUnavailable() }
+            let scoped = scopeID != 1 && size.int(0) <= 50_000 && size.int(0) <= size.int(1) / 8
+            let source = scoped ? """
+                (
+                    WITH RECURSIVE
+                    branch(id) AS (
+                        SELECT ?3 UNION
+                        SELECT n.id FROM branch b JOIN node n ON n.parent=b.id WHERE n.kind=?1
+                    ),
+                    ancestors(id) AS (
+                        SELECT parent FROM node WHERE id=?3 UNION
+                        SELECT n.parent FROM ancestors a JOIN node n ON n.id=a.id WHERE n.parent>0
+                    )
+                    SELECT n.* FROM branch b JOIN node n ON n.parent=b.id
+                    UNION ALL SELECT * FROM node WHERE id=?3
+                    UNION ALL SELECT n.* FROM ancestors a JOIN node n ON n.parent=a.id
+                        WHERE n.name='.git' AND n.id!=?3
+                )
+                """ : "node"
             let sql = """
-                SELECT parent,name,kind,bytes,files,dev,ino FROM node
-                WHERE (kind=? AND bytes>0 AND
+                SELECT parent,name,kind,bytes,files,dev,ino FROM \(source)
+                WHERE (kind=?1 AND bytes>0 AND
                     (name IN ('node_modules','.build','build','target','.next','DerivedData','.gradle',
                      'iOS DeviceSupport','watchOS DeviceSupport','tvOS DeviceSupport','avd','platforms',
                      'system-images','ndk','build-tools','.colima','com.docker.docker','group.com.docker',
                      'ms-playwright','ms-playwright-mcp') OR name GLOB '*.sdk' OR name GLOB 'AndroidStudio*'
                      OR (length(name)=36 AND name GLOB '????????-????-????-????-????????????')
                      OR bytes>=100000000))
-                   OR (kind=? AND bytes>=10000000) OR name='.git'
+                   OR (kind=?2 AND bytes>=10000000) OR name='.git'
                 """
             let matches = try Statement(db, sql)
             matches.bind(1, Int64(kindDir)); matches.bind(2, Int64(kindFile))
+            if scoped { matches.bind(3,scopeID) }
             var hits = [(MapEntry, CleanupKind, Int64)]()
             var roots = [String:(Bool,Int64)]()
             var truncated = false
@@ -248,7 +363,7 @@ struct CleanupCatalog {
             }
             return Self(items:items.sorted { $0.bytes == $1.bytes ? $0.id < $1.id : $0.bytes > $1.bytes },
                         projects:projects.sorted { $0.bytes == $1.bytes ? $0.id < $1.id : $0.bytes > $1.bytes },
-                        truncated:truncated, updated:date)
+                        truncated:truncated, updated:date, source:(store.url,scope))
         }
     }
 }

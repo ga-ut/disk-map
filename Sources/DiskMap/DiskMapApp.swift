@@ -146,7 +146,7 @@ struct ExplorerView: View {
     private var sheets: some View {
         tools.sheet(isPresented: $explorer.showingCleanup) {
             if let store = explorer.index, let data = explorer.snapshot {
-                CleanupView(store: store, data: data, explorer: explorer, monitor: monitor)
+                CleanupView(store: store, data: data, explorer: explorer, monitor: monitor, model: explorer.cleanup)
             }
         }
         .sheet(isPresented: $explorer.showingReceipt) {
