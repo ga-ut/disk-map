@@ -42,6 +42,7 @@ struct MapHistory {
         CREATE TABLE IF NOT EXISTS growth_day(day INTEGER, path TEXT, status INTEGER, dropped INTEGER, regrew INTEGER, PRIMARY KEY(day,path));
         CREATE INDEX IF NOT EXISTS growth_drops ON growth_day(path,day) WHERE dropped=1;
         """)
+        try ReadIssueStore.install(db)
         let status = try Statement(db, """
             SELECT COALESCE((SELECT unknown_errors FROM map_info LIMIT 1),errors) FROM state
             WHERE EXISTS(SELECT 1 FROM node WHERE id=1 AND parent=0)
@@ -54,7 +55,7 @@ struct MapHistory {
         priorAncestors = try GrowthSample.ancestors(db, store: store, scope: scope)
     }
 
-    func finish(_ store: DiskIndex, errors: [String], now: Date = Date()) throws {
+    func finish(_ store: DiskIndex, issues: [ScanIssue], now: Date = Date()) throws {
         let full = scope == root
         let id = try store.node(scope, in: db)
         if full {
@@ -71,8 +72,7 @@ struct MapHistory {
             let date = try Statement(db, "INSERT INTO checked VALUES(?,?)")
             try date.bind(1, scope); date.bind(2, Int64(now.timeIntervalSince1970 * 1000)); try date.run()
         }
-        let failed = try Statement(db, "INSERT INTO read_errors VALUES(?)")
-        for path in errors { try failed.bind(1, path); try failed.run() }
+        try ReadIssueStore.insert(issues, in:db)
         let stamp = try Statement(db, "UPDATE state SET updated=?, errors=?+(SELECT count(*) FROM read_errors)")
         stamp.bind(1, Int64(now.timeIntervalSince1970)); stamp.bind(2, unknownErrors); try stamp.run()
         try db.exec("DELETE FROM map_info; DELETE FROM changes; DELETE FROM growth_changes")

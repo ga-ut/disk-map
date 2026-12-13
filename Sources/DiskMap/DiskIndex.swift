@@ -84,7 +84,7 @@ struct DiskIndex {
         catch { throw IndexUnavailable() }
     }
 
-    func refresh(_ path: String, onlyIfMissing: Bool = false,
+    func refresh(_ path: String, onlyIfMissing: Bool = false, automatic: Bool = false,
                  progress: @escaping (String) -> Void = { _ in },
                  scanProgress: ((IndexProgress) -> Void)? = nil,
                  cancelled: @escaping () -> Bool = { false }) throws {
@@ -127,7 +127,11 @@ struct DiskIndex {
                 var ancestor = parentDir(path)
                 while Self.contained(ancestor, in: root) {
                     var s = stat()
-                    guard lstat(ancestor, &s) == 0, s.st_mode & S_IFMT == S_IFDIR else {
+                    guard lstat(ancestor, &s) == 0 else {
+                        let code = errno
+                        throw ReadFailure(scope:path, issues:[ScanIssue(path:ancestor, code:code)])
+                    }
+                    guard s.st_mode & S_IFMT == S_IFDIR else {
                         throw IndexError("상위 폴더가 변경되었습니다. 상위 폴더를 갱신하세요.")
                     }
                     if ancestor == root { break }
@@ -152,7 +156,12 @@ struct DiskIndex {
             }
             var st = stat()
             let exists = lstat(path, &st) == 0
-            if !exists && (errno != ENOENT || path == root) { throw IndexError("대상을 읽을 수 없습니다. 기존 색인을 유지합니다.") }
+            if !exists {
+                let code = errno
+                if code != ENOENT || path == root {
+                    throw ReadFailure(scope:path, issues:[ScanIssue(path:path, code:code)])
+                }
+            }
             // With just one direct child the cached root can be reconstructed
             // from that child, with no traversal of unrelated filesystem paths.
             var onlyChild = false
@@ -167,7 +176,8 @@ struct DiskIndex {
             if exists && st.st_mode & S_IFMT == S_IFDIR {
                 let baseline = cachedEntries.map(Int.init) ?? (path == "/" ? Self.approximateRootEntries() : nil)
                 var projection = FrontierEstimate()
-                let scanResult = scan([path], skippingDirectories: excluded,
+                let scanResult = scan([path], threads:automatic ? 2 : 8, skippingDirectories: excluded,
+                                      entryLimit:automatic ? AutoRefreshQueue.entryLimit : nil,
                                       onProgress: { progress("항목 " + $0.formatted() + "개 확인") },
                                       onScanProgress: { update in
                     guard !cancelled() else { return }
@@ -179,10 +189,10 @@ struct DiskIndex {
                                             pending: update.pendingDirectories, elapsed: update.elapsed)
                 }, readLinkCounts: true, readIdentities: true, isCancelled: cancelled)
                 if cancelled() { throw CancellationError() }
+                if scanResult.exceededLimit { throw IndexError("자동 갱신 범위를 초과했습니다. 직접 갱신해 주세요.") }
                 guard !scanResult.dirs.isEmpty, !scanResult.unreadableDirectories.contains(path),
                       path == root || scanResult.errors == 0 else {
-                    throw IndexError(path == root ? "시작 폴더를 읽을 수 없어 기존 색인을 유지했습니다." :
-                                       "일부 경로를 읽을 수 없어 기존 부분 색인을 유지했습니다.")
+                    throw ReadFailure(scope:path, issues:scanResult.issues)
                 }
                 tree = scanResult
             }
@@ -241,7 +251,7 @@ struct DiskIndex {
                 }
             }
             try writer.settleLinks(root: root, recheck: !bulk, cancelled: cancelled)
-            try history.finish(self, errors: tree?.errorPaths ?? [])
+            try history.finish(self, issues: tree?.issues ?? [])
             try timing.learn(db)
             progress("변경 사항 적용 중")
             timing.phase("변경 사항 적용 중 · 데이터베이스 커밋 중", remaining: 0.035)

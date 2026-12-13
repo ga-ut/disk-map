@@ -2,7 +2,7 @@ import CoreServices
 import Foundation
 import FSQScan
 
-// File events are hints. Keep the last known map until the user requests a refresh.
+// File events are hints. Keep the last known map until a refresh commits.
 struct FolderChanges {
     private(set) var pending = [String: FSEventStreamEventId]()
     private(set) var uncertain = false

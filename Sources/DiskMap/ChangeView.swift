@@ -149,8 +149,18 @@ struct ChangeView: View {
         let paths = state.affectedChildren(of: data.path).sorted()
         return VStack(alignment: .leading, spacing: 8) {
             Text(verbatim: data.path).lineLimit(1).truncationMode(.middle).font(.headline)
-            Text("지도를 연 뒤 macOS가 알려 준 변경입니다. 갱신한 범위만 지도에 반영됩니다.")
+            Text("주황색 점은 macOS가 이 폴더 안의 변경을 알렸다는 뜻입니다. 갱신하면 지도에 반영됩니다.")
                 .font(.caption).foregroundStyle(.secondary)
+            HStack {
+                Toggle("변경된 항목 자동 갱신", isOn:$explorer.automaticRefreshEnabled)
+                    .toggleStyle(.switch).controlSize(.small)
+                Spacer()
+                if let status = explorer.automaticRefreshStatus, explorer.automaticRefreshEnabled {
+                    Text(status).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
+            Text("켜면 지도를 연 동안 변경을 모아 백그라운드에서 갱신합니다. 검토 창을 닫은 뒤 시작하며, 5만 항목을 넘거나 변경 범위가 불분명하면 직접 갱신해야 합니다.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
             if !explorer.monitoring || state.uncertain {
                 Text("일부 변경을 확인할 수 없습니다. 최신 상태가 필요하면 전체 갱신을 선택하세요.")
                     .foregroundStyle(.orange)

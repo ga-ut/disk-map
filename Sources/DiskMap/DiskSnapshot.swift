@@ -44,6 +44,7 @@ final class DiskSnapshot {
     let lastIndexUpdate: Date
     var updated: Date { details.scanned ?? lastIndexUpdate }
     let errors: Int
+    let readHealth: ReadHealth
     let details: MapDetails
     private(set) var entries: [MapEntry] = []
     private(set) var children: [[Int]] = []
@@ -57,6 +58,8 @@ final class DiskSnapshot {
         lastIndexUpdate = Date(timeIntervalSince1970: Double(header.int(3)))
         errors = Int(header.int(4))
         details = try MapDetails(db, path: path, legacyErrors: errors)
+        readHealth = try ReadHealth.load(db, scope:path, total:errors, legacy:details.unknownErrors,
+                                         checked:details.scanned != nil)
         let columns = "SELECT id,name,kind,bytes,dev,ino FROM node WHERE parent=?"
         let all = try Statement(db, columns + " ORDER BY bytes DESC,name")
         let visible = try Statement(db, columns + " AND bytes>0 ORDER BY bytes DESC,name")

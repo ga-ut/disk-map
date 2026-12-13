@@ -18,6 +18,17 @@ package struct Entry {
 
 package let kindFile = UInt8(ascii: "f"), kindDir = UInt8(ascii: "d"), kindLink = UInt8(ascii: "l")
 
+/// A scanner failure tied to a path. `code` is a POSIX errno value.
+package struct ScanIssue: Equatable, Sendable {
+    package let path: String
+    package let code: Int32
+
+    package init(path: String, code: Int32) {
+        self.path = path
+        self.code = code
+    }
+}
+
 package final class ScanResult {
     package var dirs: [String] = []      // absolute paths; a child dir always gets a larger id than its parent
     package var dirParent: [Int32] = []  // -1 for scan roots
@@ -26,8 +37,10 @@ package final class ScanResult {
     package var dSize: [Int64] = []
     package var dFiles: [Int64] = []
     package var entries: [Entry] = []    // only when scanned with keepEntries
-    package var errors = 0
-    package var errorPaths: [String] = []
+    package var errors: Int { issues.count }
+    package var errorPaths: [String] { issues.map(\.path) }
+    package var issues: [ScanIssue] = []
+    package var exceededLimit = false
     package var unreadableDirectories = Set<String>()
 
     package func path(_ e: Entry) -> String { joinPath(dirs[Int(e.dir)], e.name) }
@@ -45,7 +58,10 @@ package final class ScanResult {
         var seen = Set<Identity>()
         for link in links {
             var info = stat()
-            guard lstat(link.path, &info) == 0 else { errors += 1; continue }
+            guard lstat(link.path, &info) == 0 else {
+                let code = errno
+                issues.append(ScanIssue(path: link.path, code: code)); continue
+            }
             if !seen.insert(Identity(device: info.st_dev, inode: info.st_ino)).inserted {
                 dAlloc[Int(entries[link.index].dir)] -= entries[link.index].alloc
                 entries[link.index].alloc = 0
@@ -83,7 +99,7 @@ package struct ScanProgress {
 ///   whole-disk index never holds millions of entries in memory — that would evict the kernel's metadata
 ///   cache on a busy machine and make the scan itself slower.
 package func scan(_ roots: [String], threads: Int = 8, keepEntries: Bool = true, excluding directory: String? = nil,
-          skippingDirectories: Set<String> = [], onProgress: ((Int) -> Void)? = nil,
+          skippingDirectories: Set<String> = [], entryLimit: Int? = nil, onProgress: ((Int) -> Void)? = nil,
           onScanProgress: ((ScanProgress) -> Void)? = nil,
           readLinkCounts: Bool = false, readIdentities: Bool = false, isCancelled: (() -> Bool)? = nil,
           onFiles: ((_ dirPath: String, _ files: ArraySlice<Entry>) -> Void)? = nil) -> ScanResult {
@@ -93,6 +109,7 @@ package func scan(_ roots: [String], threads: Int = 8, keepEntries: Bool = true,
     var scannedEntries = 0
     var processedDirectories = 0
     var discoveredEntries = 0
+    var limitedCount = 0
     let scanStarted = DispatchTime.now().uptimeNanoseconds
     var nextTypedUpdate: UInt64 = 0
     var nextUpdate: UInt64 = 0
@@ -104,8 +121,10 @@ package func scan(_ roots: [String], threads: Int = 8, keepEntries: Bool = true,
 
     for r in roots {
         var st = stat()
-        guard lstat(r, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else {
-            res.errors += 1; res.errorPaths.append(r); continue
+        let status = lstat(r, &st)
+        guard status == 0, (st.st_mode & S_IFMT) == S_IFDIR else {
+            let code = status == 0 ? ENOTDIR : errno
+            res.issues.append(ScanIssue(path: r, code: code)); continue
         }
         res.dirs.append(r); res.dirParent.append(-1); res.dirMtime.append(Int64(st.st_mtimespec.tv_sec))
         stack.append((Int32(res.dirs.count - 1), r))
@@ -134,8 +153,7 @@ package func scan(_ roots: [String], threads: Int = 8, keepEntries: Bool = true,
     let worker = {
         var kept: [Entry] = []
         var batch: [Entry] = []      // this directory's entries
-        var errs = 0
-        var failedPaths: [String] = []
+        var foundIssues: [ScanIssue] = []
         var failedDirectories = Set<String>()
         let bufSize = 256 * 1024
         let buf = UnsafeMutableRawPointer.allocate(byteCount: bufSize, alignment: 16)
@@ -169,31 +187,68 @@ package func scan(_ roots: [String], threads: Int = 8, keepEntries: Bool = true,
             let skipNames = exclusions[dpath]
             let fd = open(dpath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
             if fd < 0 {
-                errs += 1; failedPaths.append(dpath); failedDirectories.insert(dpath)
+                let code = errno
+                foundIssues.append(ScanIssue(path: dpath, code: code)); failedDirectories.insert(dpath)
             } else {
                 while isCancelled?() != true {
                     let n = getattrlistbulk(fd, &al, buf, bufSize, 0)
                     if n <= 0 {
-                        if n < 0 { errs += 1; failedPaths.append(dpath); failedDirectories.insert(dpath) }
+                        if n < 0 { let code = errno; foundIssues.append(ScanIssue(path: dpath, code: code)); failedDirectories.insert(dpath) }
                         break
                     }
                     var p = UnsafeRawPointer(buf)
                     for _ in 0 ..< Int(n) {
-                        let len = Int(p.loadUnaligned(as: UInt32.self))
+                        let remaining = bufSize - (p - UnsafeRawPointer(buf))
+                        let len = remaining >= 4 ? Int(p.loadUnaligned(as: UInt32.self)) : 0
+                        guard len >= 4, len <= remaining else {
+                            foundIssues.append(ScanIssue(path: dpath, code: EIO)); failedDirectories.insert(dpath)
+                            break
+                        }
+                        guard len >= 4 + MemoryLayout<attribute_set_t>.size else {
+                            foundIssues.append(ScanIssue(path: dpath, code: EIO)); p += len; continue
+                        }
                         var f = p + 4
                         let ret = f.loadUnaligned(as: attribute_set_t.self)
                         f += MemoryLayout<attribute_set_t>.size
                         var err: UInt32 = 0
-                        if ret.commonattr & attrgroup_t(ATTR_CMN_ERROR) != 0 { err = f.loadUnaligned(as: UInt32.self); f += 4 }
-                        if ret.commonattr & attrgroup_t(ATTR_CMN_NAME) == 0 {
-                            errs += 1; failedPaths.append(dpath); p += len; continue
+                        let recordEnd = p + len
+                        if ret.commonattr & attrgroup_t(ATTR_CMN_ERROR) != 0 {
+                            guard recordEnd - f >= 4 else {
+                                foundIssues.append(ScanIssue(path:dpath, code:EIO)); p += len; continue
+                            }
+                            err = f.loadUnaligned(as: UInt32.self); f += 4
+                        }
+                        guard ret.commonattr & attrgroup_t(ATTR_CMN_NAME) != 0,
+                              recordEnd - f >= MemoryLayout<attrreference_t>.size else {
+                            let code = err == 0 ? EIO : Int32(truncatingIfNeeded:err)
+                            foundIssues.append(ScanIssue(path:dpath, code:code)); p += len; continue
                         }
                         let nref = f.loadUnaligned(as: attrreference_t.self)
-                        let name = String(cString: (f + Int(nref.attr_dataoffset)).assumingMemoryBound(to: CChar.self))
+                        let namePointer = f + Int(nref.attr_dataoffset)
+                        let length = Int(nref.attr_length)
+                        guard namePointer >= f + MemoryLayout<attrreference_t>.size, length > 1,
+                              recordEnd - namePointer >= length,
+                              namePointer.load(fromByteOffset:length - 1, as:UInt8.self) == 0,
+                              let name = String(bytes: UnsafeRawBufferPointer(start:namePointer, count:length - 1), encoding:.utf8),
+                              !name.utf8.contains(47), !name.utf8.contains(0), name != ".", name != ".." else {
+                            foundIssues.append(ScanIssue(path: dpath, code: EILSEQ)); p += len; continue
+                        }
                         if err != 0 {
-                            errs += 1; failedPaths.append(joinPath(dpath, name)); p += len; continue
+                            let path = joinPath(dpath, name)
+                            foundIssues.append(ScanIssue(path: path, code: Int32(truncatingIfNeeded: err))); p += len; continue
                         }
                         f += MemoryLayout<attrreference_t>.size
+                        let common = ret.commonattr, file = ret.fileattr
+                        var required = (common & attrgroup_t(ATTR_CMN_DEVID) == 0 ? 0 : 4)
+                        if common & attrgroup_t(ATTR_CMN_OBJTYPE) != 0 { required += 4 }
+                        if common & attrgroup_t(ATTR_CMN_MODTIME) != 0 { required += MemoryLayout<timespec>.size }
+                        if common & attrgroup_t(ATTR_CMN_FILEID) != 0 { required += 8 }
+                        if file & attrgroup_t(ATTR_FILE_LINKCOUNT) != 0 { required += 4 }
+                        if file & attrgroup_t(ATTR_FILE_TOTALSIZE) != 0 { required += 8 }
+                        if file & attrgroup_t(ATTR_FILE_ALLOCSIZE) != 0 { required += 8 }
+                        guard namePointer - f >= required else {
+                            foundIssues.append(ScanIssue(path:joinPath(dpath,name), code:EIO)); p += len; continue
+                        }
                         var device: Int32 = 0
                         if ret.commonattr & attrgroup_t(ATTR_CMN_DEVID) != 0 {
                             device = f.loadUnaligned(as: Int32.self); f += 4
@@ -218,6 +273,12 @@ package func scan(_ roots: [String], threads: Int = 8, keepEntries: Bool = true,
                         let kind = type == 2 ? kindDir : type == 5 ? kindLink : kindFile  // VDIR=2, VLNK=5
                         batch.append(Entry(dir: id, child: -1, name: name, kind: kind, size: size, alloc: alloc, mtime: mtime, hasHardLinks: links > 1, device: device, inode: inode))
                     }
+                    if let entryLimit, batch.count > entryLimit {
+                        cond.lock()
+                        res.exceededLimit = true
+                        cond.unlock()
+                        break
+                    }
                     if let onScanProgress, batch.count - reportedEntries >= 4096 {
                         cond.lock()
                         discoveredEntries += batch.count - reportedEntries
@@ -238,6 +299,17 @@ package func scan(_ roots: [String], threads: Int = 8, keepEntries: Bool = true,
             for e in batch[..<ndirs] { childPaths.append(joinPath(dpath, e.name)) }  // strings built outside the lock
 
             cond.lock()
+            if let entryLimit {
+                limitedCount += batch.count
+                if limitedCount > entryLimit || res.exceededLimit {
+                    res.exceededLimit = true
+                    stack.removeAll()
+                    done = true
+                    cond.broadcast()
+                    cond.unlock()
+                    break
+                }
+            }
             if let onProgress {
                 scannedEntries += batch.count
                 let now = DispatchTime.now().uptimeNanoseconds
@@ -284,8 +356,7 @@ package func scan(_ roots: [String], threads: Int = 8, keepEntries: Bool = true,
 
         cond.lock()
         res.entries.append(contentsOf: kept)
-        res.errors += errs
-        res.errorPaths.append(contentsOf: failedPaths)
+        res.issues.append(contentsOf: foundIssues)
         res.unreadableDirectories.formUnion(failedDirectories)
         cond.unlock()
         finished.signal()

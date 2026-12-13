@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import CoreServices
+import Darwin
 import FSQScan
 
 private final class ScanJob: @unchecked Sendable {
@@ -18,7 +19,7 @@ final class Explorer: ObservableObject {
     @Published private(set) var scanDetail: IndexProgress?
     @Published private(set) var openingIndex = false
     @Published private(set) var status = ""
-    @Published var failure: String?
+    @Published var failure: String? { didSet { scheduleAutomaticRefresh() } }
     private(set) var index: DiskIndex?
     private var active: ScanJob?
     let directory: URL
@@ -29,14 +30,35 @@ final class Explorer: ObservableObject {
     private var acknowledged: [String: UInt64] = [:]
     @Published private(set) var changes = FolderChanges()
     @Published private(set) var monitoring = false
-    @Published var rebuild: DiskIndex?
-    @Published var showingSearch = false
-    @Published var previewURL: URL?
-    @Published var trashRequest: TrashRequest?
-    @Published var movingToTrash = false
+    @Published var showingReadIssues = false { didSet { scheduleAutomaticRefresh() } }
+    @Published var presentingTools = false { didSet { scheduleAutomaticRefresh() } }
+    @Published var readAttempts = ReadAttempts()
+    @Published var automaticRefreshEnabled: Bool {
+        didSet {
+            defaults.set(automaticRefreshEnabled, forKey: "automaticFolderRefreshEnabled")
+            if automaticRefreshEnabled {
+                enqueueAutomaticRefresh(Array(changes.pending.keys))
+            }
+            else {
+                autoRefreshWork?.cancel(); autoRefreshWork = nil
+                autoQueue = AutoRefreshQueue()
+                if automaticJob != nil { cancel() }
+                automaticRefreshStatus = nil
+            }
+        }
+    }
+    @Published private(set) var automaticRefreshStatus: String?
+    private var autoQueue = AutoRefreshQueue()
+    private var autoRefreshWork: DispatchWorkItem?
+    private var automaticJob: ScanJob?
+    @Published var rebuild: DiskIndex? { didSet { scheduleAutomaticRefresh() } }
+    @Published var showingSearch = false { didSet { scheduleAutomaticRefresh() } }
+    @Published var previewURL: URL? { didSet { scheduleAutomaticRefresh() } }
+    @Published var trashRequest: TrashRequest? { didSet { scheduleAutomaticRefresh() } }
+    @Published var movingToTrash = false { didSet { scheduleAutomaticRefresh() } }
     @Published var lastMove: SpaceReceipt?
-    @Published var showingReceipt = false
-    @Published var showingCleanup = false
+    @Published var showingReceipt = false { didSet { scheduleAutomaticRefresh() } }
+    @Published var showingCleanup = false { didSet { scheduleAutomaticRefresh() } }
 
     private struct Visit {
         let path: String
@@ -58,6 +80,7 @@ final class Explorer: ObservableObject {
         self.directory = directory
         self.defaults = defaults
         self.watchChanges = watchChanges
+        automaticRefreshEnabled = defaults.object(forKey: "automaticFolderRefreshEnabled") as? Bool ?? false
     }
 
     private var destination = ""
@@ -128,6 +151,8 @@ final class Explorer: ObservableObject {
         monitor = nil
         changes = FolderChanges()
         acknowledged = [:]
+        autoQueue = AutoRefreshQueue()
+        automaticRefreshStatus = nil
         guard watchChanges else { return }
         monitor = FolderMonitor(store, since: since) { [weak self] events, lost in
             guard let self, self.index?.url == store.url else { return }
@@ -136,8 +161,15 @@ final class Explorer: ObservableObject {
             for (path, id) in events {
                 if self.acknowledged.contains(where: { id <= $0.value && DiskIndex.contained(path, in: $0.key) }) { continue }
                 next.add(path, id: id)
+                if self.automaticRefreshEnabled && !next.uncertain {
+                    self.autoQueue.add(path, root:store.root)
+                }
             }
             self.changes = next
+            if next.uncertain {
+                self.automaticRefreshStatus = "변경 알림 누락 · 수동 갱신 필요"
+                self.autoQueue = AutoRefreshQueue()
+            } else { self.scheduleAutomaticRefresh() }
         }
         monitoring = monitor != nil
     }
@@ -152,11 +184,12 @@ final class Explorer: ObservableObject {
         run(index, path: path, opening: false)
     }
 
-    private func run(_ store: DiskIndex, path: String, opening: Bool, showPath: String? = nil, force: Bool = false) {
+    private func run(_ store: DiskIndex, path: String, opening: Bool, showPath: String? = nil, force: Bool = false, automatic: Bool = false) {
         cancel()
         let job = ScanJob()
         let started = FSEventsGetCurrentEventId()
         active = job; scanning = URL(fileURLWithPath: path)
+        if automatic { automaticJob = job }
         openingIndex = opening
         scanDetail = nil
         failure = nil
@@ -164,7 +197,7 @@ final class Explorer: ObservableObject {
             do {
                 let reused = opening && !force ? try store.hasMap() : false
                 if !reused {
-                    try store.refresh(path, onlyIfMissing: opening && !force, scanProgress: { detail in
+                    try store.refresh(path, onlyIfMissing: opening && !force, automatic:automatic, scanProgress: { detail in
                         DispatchQueue.main.async { if self.active === job { self.scanDetail = detail } }
                     }, cancelled: { job.cancelled })
                 }
@@ -172,6 +205,7 @@ final class Explorer: ObservableObject {
                     guard self.active === job else { return }
                     self.active = nil; self.scanning = nil
                     if opening {
+                        if self.index?.url != store.url { self.readAttempts = ReadAttempts() }
                         self.backStack = []; self.forwardStack = []
                         self.previewURL = nil
                         self.index = store
@@ -183,17 +217,95 @@ final class Explorer: ObservableObject {
                         self.changes.acknowledge(path, through: started, full: full)
                         self.acknowledged = self.acknowledged.filter { !DiskIndex.contained($0.key, in: path) }
                         self.acknowledged[path] = started
+                        self.autoQueue.acknowledge(path, pending:self.changes.pending, full:full)
+                        if full { self.automaticRefreshStatus = nil }
+                        if self.acknowledged.count > 512 {
+                            self.acknowledged = self.acknowledged.filter { $0.value >= started }
+                        }
                     }
-                    self.status = reused ? "저장한 색인" : path == store.root ? "전체 색인 완료" : "부분 갱신 완료 · " + baseName(path)
+                    if !reused { self.readAttempts.clear(scope: path) }
+                    let kind = automatic ? "자동" : "부분"
+                    self.status = reused ? "저장한 색인" : path == store.root ? "전체 색인 완료" : kind + " 갱신 완료 · " + baseName(path)
                     self.show(opening ? (showPath ?? store.root) : self.destination)
+                    if automatic {
+                        self.automaticJob = nil
+                        self.automaticRefreshStatus = self.status
+                    }
+                    if !opening { self.scheduleAutomaticRefresh() }
                 }
             } catch {
                 DispatchQueue.main.async {
                     guard self.active === job else { return }
                     self.active = nil; self.scanning = nil
-                    if error is IndexUnavailable && !force { self.rebuild = store }
-                    else { self.failure = error.localizedDescription }
+                    if automatic && !self.automaticRefreshEnabled {
+                        self.automaticJob = nil
+                        return
+                    }
+                    if error is IndexUnavailable && !force && !automatic { self.rebuild = store }
+                    else {
+                        if self.index?.url == store.url { self.readAttempts.record(error, scope: path) }
+                        if !automatic { self.failure = error.localizedDescription }
+                    }
+                    if automatic {
+                        self.automaticJob = nil
+                        self.automaticRefreshStatus = "일부 폴더 갱신 실패 · 수동 확인 필요"
+                    }
+                    if !opening { self.scheduleAutomaticRefresh() }
                 }
+            }
+        }
+    }
+
+    private var canAutoRefresh: Bool {
+        automaticRefreshEnabled && !changes.uncertain && !busy && !showingCleanup &&
+        !showingSearch && !showingReceipt && !showingReadIssues && !presentingTools &&
+        trashRequest == nil && previewURL == nil && failure == nil && rebuild == nil
+    }
+
+    private func scheduleAutomaticRefresh() {
+        guard automaticRefreshEnabled, index != nil else { return }
+        if autoQueue.overflowed {
+            automaticRefreshStatus = "변경이 많아 직접 갱신이 필요합니다."
+            return
+        }
+        guard canAutoRefresh, !autoQueue.paths.isEmpty, autoRefreshWork == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            self?.autoRefreshWork = nil
+            self?.runNextAutomaticRefresh()
+        }
+        autoRefreshWork = work
+        DispatchQueue.main.asyncAfter(deadline:.now() + 1.5, execute:work)
+    }
+
+    func enqueueAutomaticRefresh(_ paths: [String]) {
+        guard automaticRefreshEnabled, let root = index?.root else { return }
+        for path in paths { autoQueue.add(path,root:root) }
+        scheduleAutomaticRefresh()
+    }
+
+    private func runNextAutomaticRefresh() {
+        guard canAutoRefresh, automaticJob == nil, let index, let changed = autoQueue.takeNext() else { return }
+        let check = ScanJob()
+        automaticJob = check
+        automaticRefreshStatus = "변경된 항목 확인 중"
+        worker.async {
+            let target = try? AutoRefreshQueue.target(changed,in:index)
+            DispatchQueue.main.async {
+                guard self.automaticJob === check else { return }
+                self.automaticJob = nil
+                guard self.automaticRefreshEnabled, self.index?.url == index.url,
+                      !self.changes.uncertain, !self.autoQueue.overflowed else { return }
+                guard self.canAutoRefresh else {
+                    self.autoQueue.add(changed,root:index.root)
+                    return
+                }
+                guard let target else {
+                    self.automaticRefreshStatus = "자동 갱신 범위 밖 · 직접 갱신 필요"
+                    self.scheduleAutomaticRefresh()
+                    return
+                }
+                self.automaticRefreshStatus = "변경된 항목 갱신 중 · " + baseName(target)
+                self.run(index, path:target, opening:false, automatic:true)
             }
         }
     }
@@ -258,7 +370,10 @@ final class Explorer: ObservableObject {
         }
     }
 
-    func cancel() { active?.cancel(); active = nil; scanning = nil }
+    func cancel() {
+        active?.cancel(); active = nil; scanning = nil
+        automaticJob = nil
+    }
     func up() { if canGoUp, let path = snapshot?.path { show(parentDir(path)) } }
     func enter(_ id: Int) {
         guard let snapshot, snapshot.entries.indices.contains(id) else { return }

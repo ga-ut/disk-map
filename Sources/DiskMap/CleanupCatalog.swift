@@ -76,7 +76,6 @@ struct CleanupCatalog {
     let projects: [CleanupProject]
     let truncated: Bool
     let updated: Date
-    let errors: Int
     var groups: [(kind: CleanupKind, bytes: Int64, count: Int)] {
         Dictionary(grouping: items, by: \.category).map { (key, values) in
             (kind: key, bytes: values.reduce(Int64(0)) { $0 + $1.bytes }, count: values.count)
@@ -145,10 +144,9 @@ struct CleanupCatalog {
         defer { watcher.stop() }
         return try db.transaction(write: false) {
             guard try store.node(scope, in: db) != nil else { throw IndexUnavailable() }
-            let state = try Statement(db, "SELECT updated,errors FROM state")
+            let state = try Statement(db, "SELECT updated FROM state")
             guard try state.next() else { throw IndexUnavailable() }
             let date = Date(timeIntervalSince1970: Double(state.int(0)))
-            let errors = Int(state.int(1))
             let parent = try Statement(db, "SELECT parent,name,bytes FROM node WHERE id=?")
             var paths = [Int64:(String,Int64)]()
             func locate(_ id: Int64, depth: Int = 0) throws -> (String,Int64) {
@@ -250,7 +248,7 @@ struct CleanupCatalog {
             }
             return Self(items:items.sorted { $0.bytes == $1.bytes ? $0.id < $1.id : $0.bytes > $1.bytes },
                         projects:projects.sorted { $0.bytes == $1.bytes ? $0.id < $1.id : $0.bytes > $1.bytes },
-                        truncated:truncated, updated:date, errors:errors)
+                        truncated:truncated, updated:date)
         }
     }
 }

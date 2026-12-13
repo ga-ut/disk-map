@@ -34,6 +34,8 @@ struct DiskMapApp: App {
                     .keyboardShortcut("k", modifiers: [.command, .shift])
                     .disabled(explorer.snapshot == nil || explorer.busy)
                 Button("디스크 상태 및 알림…") { explorer.showingReceipt = true }
+                Button("읽기 상태…") { explorer.showingReadIssues = true }
+                    .disabled(explorer.snapshot == nil || explorer.busy)
                 Button("훑어보기") {
                     if let entry = explorer.selectedEntry { explorer.preview(entry) }
                 }.keyboardShortcut(.space, modifiers: [])
@@ -175,6 +177,12 @@ struct ExplorerView: View {
         .sheet(item: $changes) { tab in
             if let data = explorer.snapshot { ChangeView(data: data, explorer: explorer, pending: tab == .events) }
         }
+        .sheet(isPresented: $explorer.showingReadIssues) {
+            if let data = explorer.snapshot, let store = explorer.index {
+                ReadIssueView(store:store, data:data, explorer:explorer)
+            }
+        }
+        .onChange(of: library || duplicates || changes != nil) { explorer.presentingTools = $0 }
     }
 
     var body: some View {
@@ -233,7 +241,7 @@ struct ExplorerView: View {
                 if !affected.isEmpty || explorer.changes.pending[path] != nil || explorer.changes.uncertain {
                     Button { changes = .events } label: {
                         Label("변경 감지", systemImage: "circle.fill").font(.caption).foregroundStyle(.orange)
-                    }.help("변경된 항목 확인")
+                    }.help("macOS가 알린 변경입니다. 갱신할 때 지도에 반영됩니다.")
                 }
                 VStack(alignment: .trailing, spacing: 3) {
                     Text(byteText(size)).font(.system(size: 24, weight: .medium)).monospacedDigit()
@@ -304,10 +312,8 @@ struct ExplorerView: View {
                 Text("두 번 클릭해 탐색 · ⌘F 검색").foregroundStyle(.secondary)
                 Spacer()
                 if explorer.index?.root == "/" { Text("시동 디스크 · 별도 마운트 제외").foregroundStyle(.secondary) }
-                if data.errors > 0 {
-                    Text("전체 읽기 오류 \(data.errors)건").foregroundStyle(.orange)
-                        .help(data.details.unknownErrors > 0 ? "이전 버전에서 기록한 오류는 전체 갱신 후 다시 집계됩니다." : "전체 색인에 남아 있는 읽기 오류")
-                }
+                ReadStatusButton(data:data, explorer:explorer) { explorer.showingReadIssues = true }
+                    .disabled(explorer.busy).layoutPriority(1)
                 Text(explorer.movingToTrash ? "휴지통으로 이동 중…" : explorer.status).lineLimit(1)
                 Button("용량 변화") { changes = .comparison }.buttonStyle(.link)
                 Text("이 폴더 확인 " + time(data.details.scanned)).lineLimit(1)

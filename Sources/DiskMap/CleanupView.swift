@@ -95,6 +95,7 @@ struct CleanupView: View {
     @State private var query = ""
     @State private var pending: TrashRequest?
     @State private var changes = false
+    @State private var readIssues = false
     @State private var selected: String?
 
     var body: some View {
@@ -138,7 +139,8 @@ struct CleanupView: View {
                 else if let catalog = model.catalog, tab != 2 {
                     Text("색인 갱신 \(catalog.updated.formatted(date:.abbreviated,time:.shortened))")
                         .help("최근 갱신 시각입니다. 부분 갱신 전의 다른 폴더 정보가 남아 있을 수 있습니다.")
-                    if catalog.errors > 0 { Text("읽기 오류 \(catalog.errors.formatted())건").foregroundStyle(.orange) }
+                    ReadStatusButton(data:data, explorer:explorer) { readIssues = true }
+                        .disabled(explorer.busy)
                     if catalog.truncated { Text("일부 항목만 표시 · 더 작은 폴더에서 확인하세요").foregroundStyle(.orange) }
                 }
                 Spacer()
@@ -156,6 +158,7 @@ struct CleanupView: View {
         .task { monitor.sample(); await model.load(store,scope:data.path) }
         .onDisappear { model.cancel() }
         .sheet(isPresented:$changes) { ChangeView(data:data,explorer:explorer,pending:false) }
+        .sheet(isPresented:$readIssues) { ReadIssueView(store:store, data:data, explorer:explorer) }
         .onChange(of:explorer.snapshot?.path) { next in if next != data.path { dismiss() } }
         .onChange(of:explorer.scanning) { path in
             if path != nil { model.cancel(); dismiss() }
