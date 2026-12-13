@@ -209,7 +209,10 @@ final class Explorer: ObservableObject {
                     guard self.active === job else { return }
                     self.active = nil; self.scanning = nil
                     if opening {
-                        if self.index?.url != store.url { self.readAttempts = ReadAttempts() }
+                        if self.index?.url != store.url {
+                            self.cleanup.detach()
+                            self.readAttempts = ReadAttempts()
+                        }
                         self.backStack = []; self.forwardStack = []
                         self.previewURL = nil
                         self.index = store
@@ -244,6 +247,7 @@ final class Explorer: ObservableObject {
                 DispatchQueue.main.async {
                     guard self.active === job else { return }
                     self.active = nil; self.scanning = nil
+                    if !self.showingCleanup { self.cleanup.refreshInterrupted() }
                     if automatic && !self.automaticRefreshEnabled {
                         self.automaticJob = nil
                         return
@@ -386,6 +390,7 @@ final class Explorer: ObservableObject {
     }
 
     func cancel() {
+        if active != nil { cleanup.refreshInterrupted() }
         active?.cancel(); active = nil; scanning = nil
         automaticJob = nil
     }

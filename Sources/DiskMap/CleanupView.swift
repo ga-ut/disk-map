@@ -98,10 +98,6 @@ struct CleanupView: View {
                 } else if explorer.scanning != nil || (model.loading && model.catalog != nil) {
                     ProgressView().controlSize(.small)
                     Text("변경된 항목을 색인에 반영하는 중…")
-                } else if let progress = model.progress {
-                    ProgressView().controlSize(.small)
-                    Text(progress).lineLimit(1)
-                    Button("검사 취소") { model.cancel() }
                 } else if let issue = model.issue { Text(issue).foregroundStyle(.orange).lineLimit(2).help(issue) }
                 else if let catalog = model.catalog, tab != 2 {
                     Text("색인 갱신 \(catalog.updated.formatted(date:.abbreviated,time:.shortened))")
@@ -113,9 +109,12 @@ struct CleanupView: View {
                 Spacer()
                 if data.path != "/", tab != 2,
                    model.catalog?.items.contains(where:{ $0.entry.inode == 0 && $0.category.buildOutput }) == true {
-                    Button("이 폴더 갱신") { model.cancel(); explorer.refreshItem(data.path) }
+                    Button("이 폴더 갱신") { model.pauseForRefresh(); explorer.refreshItem(data.path) }
                         .help("이전 색인에 없는 식별 정보를 얻기 위해 현재 폴더와 하위 항목만 다시 읽습니다.")
-                        .disabled(explorer.busy || model.progress != nil)
+                        .disabled(working)
+                }
+                if model.progress != nil || model.remainingCount > 0 {
+                    CleanupControl(model:model).disabled(working)
                 }
                 if model.movedCount > 0 {
                     Label("휴지통 이동 \(model.movedCount)개 · \(byteText(model.movedBytes))",systemImage:"checkmark.circle")
@@ -178,7 +177,6 @@ struct CleanupView: View {
 
     private func items(_ catalog: CleanupCatalog) -> some View {
         let matches = matching(catalog)
-        let next = Array(matches.lazy.filter { model.reviews[$0.id] == nil }.prefix(10))
         let rows = candidates ? matches.filter { model.reviews[$0.id]?.permit != nil } : matches
         return HStack(spacing:0) {
             ScrollView {
@@ -195,13 +193,19 @@ struct CleanupView: View {
                     Toggle("정리 후보만",isOn:$candidates).toggleStyle(.checkbox)
                     Text("\(rows.count.formatted())개").font(.caption).foregroundStyle(.secondary)
                     if !model.restored.isEmpty {
-                        Text("최근 결과 \(model.restored.count)개").font(.caption).foregroundStyle(.secondary)
-                            .help("이 지도의 최근 검사 결과입니다. 정리 후보는 최대 10분간 유지하고, 이동 전에 다시 검사합니다.")
+                        Text("최근 결과 \(model.restored.count.formatted())개").font(.caption).foregroundStyle(.secondary)
+                            .help("이전에 검사한 결과를 재사용했습니다. 휴지통으로 옮기기 직전에 다시 검사합니다.")
                     }
                     Spacer()
                     if project != nil { Button("프로젝트 필터 해제") { project = nil } }
-                    Button(next.isEmpty ? (matches.isEmpty ? "검사할 항목 없음" : "검사 완료") : "다음 \(next.count)개 검사") { model.check(next) }
-                        .disabled(next.isEmpty || model.progress != nil || working)
+                    if model.progress != nil || (model.paused && model.remainingCount > 0) {
+                        CleanupProgress(model:model)
+                    } else if model.remainingCount > 0 {
+                        Text("미검사 \(model.remainingCount.formatted())개").foregroundStyle(.secondary)
+                    } else if model.totalCount > 0 {
+                        Label("검사 완료 \(model.totalCount.formatted())개",systemImage:"checkmark.circle")
+                            .foregroundStyle(.teal)
+                    }
                 }.padding(11)
                 Divider()
                 if rows.isEmpty {
@@ -211,7 +215,7 @@ struct CleanupView: View {
                     List(rows) { item in itemRow(item) }.listStyle(.plain).buttonStyle(.borderless)
                 }
                 Divider()
-                Text("큰 항목 10개를 자동 검사합니다. 휴지통으로 이동하기 전에 사용 여부와 변경 사항을 다시 확인합니다.")
+                Text("창을 닫아도 앱이 실행 중이면 검사가 이어집니다. 휴지통으로 옮기기 전에는 다시 확인합니다.")
                     .font(.caption).foregroundStyle(.secondary).padding(10)
             }
         }
@@ -278,7 +282,7 @@ struct CleanupView: View {
                         }
                         Spacer()
                         Button("Finder") { explorer.reveal(item.id) }
-                        Button("이 항목 갱신") { model.cancel(); explorer.refreshItem(item.id) }.disabled(working)
+                        Button("이 항목 갱신") { model.pauseForRefresh(); explorer.refreshItem(item.id) }.disabled(working)
                         if let permit = review?.permit {
                             Button("휴지통으로 이동…") {
                                 do { pending = try TrashRequest(store:store,entry:item.entry,permit:permit) }

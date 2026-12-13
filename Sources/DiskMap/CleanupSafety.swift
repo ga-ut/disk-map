@@ -16,13 +16,13 @@ struct CleanupAssessment {
 struct CleanupProbe {
     private let openPaths: [String]
 
-    static func capture() throws -> CleanupProbe {
-        let result = try CleanupCommand.run("/usr/sbin/lsof", ["-nP", "-F0tn", "-u", String(getuid())])
+    static func capture(watchedRoot: String? = nil) throws -> CleanupProbe {
+        let result = try CleanupCommand.run("/usr/sbin/lsof", ["-nP", "-F0atn", "-u", String(getuid())])
         guard result.status == 0 else { throw IndexError("사용 중인 파일을 확인할 수 없습니다.") }
-        return try CleanupProbe(lsofOutput: result.output)
+        return try CleanupProbe(lsofOutput: result.output, watchedRoot:watchedRoot)
     }
 
-    init(lsofOutput data: Data) throws {
+    init(lsofOutput data: Data, watchedRoot: String? = nil) throws {
         // With -F0 the last record must end in NUL + newline. A partial snapshot
         // must never look like evidence that no process is using a directory.
         let incomplete = IndexError("열린 파일 목록이 불완전합니다.")
@@ -52,6 +52,12 @@ struct CleanupProbe {
                 guard bytes == 0 && (errno == 0 || errno == ESRCH) else { throw incomplete }
             } else if name.hasPrefix("n/") {
                 let path = String(name.dropFirst())
+                // macOS keeps a read descriptor on the watched root. When
+                // that root is a Git project, counting our own watch would
+                // mark every build below it busy. Keep all other handles.
+                if pid == getpid(), let watchedRoot, Self.normalized(path) == Self.normalized(watchedRoot),
+                   parts.contains("tDIR"), parts.contains("ar"), let field = parts.first,
+                   Int(field.dropFirst()) != nil { continue }
                 paths.insert(Self.normalized(path).lowercased() + "/")
             } else if parts.contains("tREG") || parts.contains("tDIR") {
                 throw incomplete

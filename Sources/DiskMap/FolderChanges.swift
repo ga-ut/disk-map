@@ -37,15 +37,16 @@ struct FolderChanges {
     }
 }
 
-// Delivery is on the main queue, with a retained context independent of the
-// stream owner's lifetime. No polling or writes to the user's indexed folders.
+// Live monitoring delivers on the main queue. A one-shot history reader can
+// use its own serial queue, including changes made by the current process.
 final class FolderMonitor {
     private final class Context {
         let root: String
         let watchedRoot: String
         let exclusions: Set<String>
         let receive: ([(String, UInt64)], UInt64?) -> Void
-        init(_ index: DiskIndex, receive: @escaping ([(String, UInt64)], UInt64?) -> Void) {
+        let historyDone: (() -> Void)?
+        init(_ index: DiskIndex, historyDone: (() -> Void)?, receive: @escaping ([(String, UInt64)], UInt64?) -> Void) {
             root = index.root
             // Foundation can abbreviate /private/tmp to /tmp. FSEvents uses
             // the physical prefix, including for vanished paths.
@@ -57,6 +58,7 @@ final class FolderMonitor {
             excluded.insert(index.directory.path)
             exclusions = excluded
             self.receive = receive
+            self.historyDone = historyDone
         }
 
         func deliver(_ count: Int, _ paths: UnsafeMutableRawPointer, _ flags: UnsafePointer<FSEventStreamEventFlags>,
@@ -66,10 +68,11 @@ final class FolderMonitor {
                                    kFSEventStreamEventFlagKernelDropped | kFSEventStreamEventFlagEventIdsWrapped |
                                    kFSEventStreamEventFlagRootChanged)
             var lost: UInt64?
+            var complete = false
             var batch = [(String, UInt64)]()
             for i in 0..<count {
-                if flags[i] & UInt32(kFSEventStreamEventFlagHistoryDone) != 0 { continue }
                 if flags[i] & lostFlags != 0 { lost = ids[i]; continue }
+                if flags[i] & UInt32(kFSEventStreamEventFlagHistoryDone) != 0 { complete = true; continue }
                 var path = String(cString: names[i])
                 if !root.hasPrefix("/System/Volumes/Data"), path.hasPrefix("/System/Volumes/Data/") {
                     path.removeFirst("/System/Volumes/Data".count)
@@ -82,18 +85,20 @@ final class FolderMonitor {
                 batch.append((path, ids[i]))
             }
             if !batch.isEmpty || lost != nil { receive(batch, lost) }
+            if complete { historyDone?() }
         }
     }
 
     private let stream: FSEventStreamRef
 
-    init?(_ index: DiskIndex, since: UInt64, receive: @escaping ([(String, UInt64)], UInt64?) -> Void) {
-        let box = Context(index, receive: receive)
+    init?(_ index: DiskIndex, since: UInt64, queue: DispatchQueue = .main, historyDone: (() -> Void)? = nil,
+          receive: @escaping ([(String, UInt64)], UInt64?) -> Void) {
+        let box = Context(index, historyDone: historyDone, receive: receive)
         var context = FSEventStreamContext(version: 0, info: Unmanaged.passUnretained(box).toOpaque(),
                                           retain: { UnsafeRawPointer(Unmanaged<Context>.fromOpaque($0!).retain().toOpaque()) },
                                           release: { Unmanaged<Context>.fromOpaque($0!).release() }, copyDescription: nil)
         let flags = UInt32(kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagWatchRoot |
-                           kFSEventStreamCreateFlagIgnoreSelf)
+                           (historyDone == nil ? kFSEventStreamCreateFlagIgnoreSelf : 0))
         let created = withExtendedLifetime(box) {
             FSEventStreamCreate(nil, { _, context, count, paths, flags, ids in
                 guard let context else { return }
@@ -101,7 +106,7 @@ final class FolderMonitor {
             }, &context, [box.watchedRoot] as CFArray, since, 0.8, flags)
         }
         guard let created else { return nil }
-        FSEventStreamSetDispatchQueue(created, .main)
+        FSEventStreamSetDispatchQueue(created, queue)
         guard FSEventStreamStart(created) else {
             FSEventStreamInvalidate(created); FSEventStreamRelease(created)
             return nil

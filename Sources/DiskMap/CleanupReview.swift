@@ -33,7 +33,7 @@ struct CleanupPermit {
     let signature: Data
 
     func validate(_ store: DiskIndex) throws {
-        let current = try CleanupReview.inspect(item, store:store, probe:CleanupProbe.capture())
+        let current = try CleanupReview.inspect(item, store:store, probe:CleanupProbe.capture(watchedRoot:store.root))
         guard current.assessment.risk == .candidate, let next = current.permit else {
             throw IndexError(current.assessment.reason)
         }
@@ -45,6 +45,7 @@ struct CleanupReview {
     let assessment: CleanupAssessment
     var permit: CleanupPermit?
     var modified: Date?
+    var inspectedAt = Date()
 
     static func sdkActivity(_ item:CleanupItem, cache:URL) -> CleanupAssessment {
         // Clang's SDK stat cache is an activity hint, not proof of disuse.

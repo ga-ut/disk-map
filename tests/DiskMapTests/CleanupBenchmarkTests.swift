@@ -15,16 +15,23 @@ final class CleanupBenchmarkTests: XCTestCase {
         guard try store.hasMap() else { throw XCTSkip("No existing startup map") }
         let page = try store.page(store.root)
         func now() -> Double { ProcessInfo.processInfo.systemUptime }
-        let model = CleanupModel()
+        let model = CleanupModel(persist:false)
+        defer { model.detach() }
         let start = now()
         model.open(store,scope:store.root)
         while model.loading && now() - start < 90 { try await Task.sleep(nanoseconds:2_000_000) }
         let classified = now()
         let catalog = try XCTUnwrap(model.catalog)
-        while model.progress != nil && now() - start < 120 { try await Task.sleep(nanoseconds:2_000_000) }
-        XCTAssertNil(model.progress)
+        // Limit the live benchmark to the first visible results. The queue can
+        // publish several items at once, so report the actual sample size.
+        let minimum = min(10,catalog.items.count)
+        while model.completedCount < minimum && model.progress != nil && now() - start < 120 {
+            try await Task.sleep(nanoseconds:2_000_000)
+        }
+        model.cancel()
         XCTAssertNil(model.issue)
         let checked = now(), count = model.reviews.count
+        XCTAssertGreaterThanOrEqual(count,minimum)
         model.close()
         var openTimes = [Double]()
         for _ in 0..<5 {
@@ -32,7 +39,8 @@ final class CleanupBenchmarkTests: XCTestCase {
             model.open(store,scope:store.root)
             openTimes.append((now() - began) * 1000)
             XCTAssertFalse(model.loading)
-            XCTAssertEqual(model.restored.count,count)
+            XCTAssertEqual(model.restored.count,model.completedCount)
+            XCTAssertLessThanOrEqual(model.completedCount,count)
             XCTAssertNil(model.progress)
             model.close()
         }

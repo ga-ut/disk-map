@@ -65,6 +65,14 @@ struct CleanupReviewCache {
 
     mutating func clear() { records.removeAll() }
 
+    // Snapshot on the persistence queue, not the main actor. Include results
+    // outside the current folder when navigating within the same disk map.
+    func save(index: DiskIndex, since: UInt64, scope: String) {
+        let values = records.filter { $0.key.index == index.url }.values
+        let reviews = Dictionary(uniqueKeysWithValues: values.map { ($0.item.id, $0.review) })
+        CleanupHistory(index:index).save(items:values.map(\.item), reviews:reviews, since:since, scope:scope)
+    }
+
     // A change to a Git index, ignore rule or build marker may affect every
     // candidate below its parent even if none of their own files changed.
     private static let markers: Set<String> = [
@@ -72,7 +80,7 @@ struct CleanupReviewCache {
         "settings.gradle", "build.gradle", "settings.gradle.kts", "build.gradle.kts", "cmakelists.txt"
     ]
 
-    private static func affectedRoot(_ path: String) -> String {
+    static func affectedRoot(_ path: String) -> String {
         let change = path.lowercased()
         for marker in ["/.git/", ".xcodeproj/", ".xcworkspace/"] {
             if let range = change.range(of:marker) {

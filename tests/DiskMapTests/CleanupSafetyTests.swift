@@ -21,6 +21,23 @@ final class CleanupSafetyTests: XCTestCase {
         XCTAssertEqual(result.status, 0)
     }
 
+    func testOnlyOwnReadDescriptorAtWatchedRootIsExcluded() throws {
+        let root = "/demo/project"
+        let selfWatch = "p\(getpid())\0\nf4\0ar\0tDIR\0n\(root)\0\n"
+        func busy(_ extra: String, watching: String? = root) throws -> Bool {
+            let data = Data(("p1\0\nfcwd\0n/other\0\n" + selfWatch + extra).utf8)
+            return try CleanupProbe(lsofOutput:data,watchedRoot:watching).isOpen(root)
+        }
+        XCTAssertFalse(try busy(""))
+        XCTAssertTrue(try busy("",watching:nil))
+        XCTAssertTrue(try busy("",watching:"/demo"))
+        XCTAssertTrue(try busy("p1\0\nf4\0ar\0tDIR\0n\(root)\0\n"))
+        XCTAssertTrue(try busy("fcwd\0ar\0tDIR\0n\(root)\0\n"))
+        XCTAssertTrue(try busy("f5\0au\0tDIR\0n\(root)\0\n"))
+        XCTAssertTrue(try busy("f6\0ar\0tDIR\0n\(root)/.build\0\n"))
+        XCTAssertTrue(try busy("f7\0ar\0tREG\0n\(root)/app.o\0\n"))
+    }
+
     private func idle(_ path: String = "/unrelated") throws -> CleanupProbe {
         try CleanupProbe(lsofOutput: Data("p1\0\nfcwd\0n\(path)\0\n".utf8))
     }

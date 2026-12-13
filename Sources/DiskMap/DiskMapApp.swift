@@ -11,6 +11,9 @@ struct DiskMapApp: App {
             ExplorerView(explorer: explorer)
                 .environmentObject(monitor)
                 .onAppear(perform: explorer.launch)
+                .onReceive(NotificationCenter.default.publisher(for:NSApplication.willTerminateNotification)) { _ in
+                    explorer.cleanup.flushForExit()
+                }
         }
         .defaultSize(width: 1060, height: 690)
         .commands {
@@ -80,6 +83,9 @@ struct ExplorerView: View {
             }
             if let data = explorer.snapshot {
                 browser(data)
+                if !explorer.showingCleanup && !explorer.busy {
+                    BackgroundCleanupStatus(model:explorer.cleanup)
+                }
                 if let target = explorer.scanning {
                     HStack(spacing: 14) {
                         VStack(alignment: .leading, spacing: 5) {

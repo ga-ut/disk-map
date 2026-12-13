@@ -24,7 +24,7 @@ enum IndexLibraryError: LocalizedError {
 }
 
 enum IndexLibrary {
-    private static let suffixes = ["", "-wal", "-shm", "-journal"]
+    private static let suffixes = ["", "-wal", "-shm", "-journal", CleanupHistory.suffix]
 
     static func load(directory: URL, active: DiskIndex?) throws -> [IndexLibraryItem] {
         if !FileManager.default.fileExists(atPath: directory.path) { return [] }
