@@ -50,6 +50,16 @@ final class CleanupFlowTests: XCTestCase {
         model.close()
         model.open(index,scope:index.root)
         XCTAssertEqual(model.restored.count,3)
+        // An unrelated build can fill the map's pending list while paused.
+        // Data loss is still reported to the map but all events reached us.
+        model.cancel()
+        let edits = (1...5000).map { (index.root + "/other/file-\($0)",UInt64($0)) }
+        ex.receiveChanges(edits,lost:nil,for:index)
+        XCTAssertTrue(ex.changes.uncertain)
+        XCTAssertEqual(model.completedCount,3)
+        model.resume()
+        XCTAssertNil(model.progress)
+        XCTAssertEqual(model.completedCount,3)
         var moved: Int64 = 0
         for (offset,item) in items.enumerated() {
             let permit = try XCTUnwrap(model.reviews[item.id]?.permit, model.issue ?? "Expected a clean fixture")

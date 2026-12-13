@@ -375,7 +375,7 @@ final class CleanupModel: ObservableObject {
     // inspections while promptly displaying the first and last results.
     private func publish(force: Bool) {
         let now = ProcessInfo.processInfo.systemUptime
-        if !buffered.isEmpty && (force || now - lastPublication >= 0.15) {
+        if !buffered.isEmpty && (force || now - lastPublication >= (visible ? 0.35 : 0.75)) {
             reviews.merge(buffered) { _,new in new }
             buffered.removeAll(keepingCapacity:true)
             lastPublication = now
@@ -420,14 +420,26 @@ final class CleanupModel: ObservableObject {
 
     private func invalidate(_ paths: [String], index: DiskIndex, lost: Bool = false, allowRetry: Bool = false) {
         guard store?.url == index.url else { return }
-        if lost || (!restoredHistory && persist && replayChanges.count + paths.count > 4096) {
+        if lost {
             if allowRetry { changedRows.formUnion(reviews.keys); changedRows.formUnion(buffered.keys) }
             cache.clear(); reviews = [:]; restored = []; buffered = [:]
             invalid.formUnion(active.keys)
             restoredHistory = true; replayChanges = []
+            // Future reviews start after this gap. Do not replay a known
+            // gap indefinitely on every subsequent launch.
+            if persist { checkpoint = CleanupHistory.checkpoint() }
             historyDirty = true; save(force:true)
         } else {
-            if !restoredHistory && persist { replayChanges.formUnion(paths) }
+            if !restoredHistory && persist {
+                replayChanges.formUnion(paths)
+                if replayChanges.count > 4096 {
+                    // Too many paths to reconcile with the in-flight disk
+                    // restore. Suppress that restore only. We have every live
+                    // event and can still invalidate memory selectively.
+                    restoredHistory = true
+                    replayChanges = []
+                }
+            }
             guard !paths.isEmpty, cache.count > 0 || !active.isEmpty else { return }
             let removed = cache.invalidate(paths:paths,index:index)
             discard(removed)

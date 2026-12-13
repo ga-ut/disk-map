@@ -110,6 +110,8 @@ struct CleanupReviewCache {
         // Collapse event bursts into prefix sets instead of comparing every
         // cached candidate to every changed file on the main queue.
         let changed = Set(paths.filter { $0.hasPrefix("/") }.map(Self.affectedRoot))
+        guard !changed.isEmpty else { return [] }
+        let prefixes = changed.count <= 8 ? changed.map { $0 == "/" ? "/" : $0 + "/" } : []
         var ancestors = Set<String>()
         for path in changed {
             var cursor = path
@@ -120,6 +122,12 @@ struct CleanupReviewCache {
             var cursor = key.path.lowercased()
             if ancestors.contains(cursor) {
                 removed.insert(key.path)
+                continue
+            }
+            // Most live batches are tiny. Avoid allocating every ancestor
+            // of every cached row on the main thread for a single write.
+            if !prefixes.isEmpty {
+                if prefixes.contains(where: { cursor.hasPrefix($0) }) { removed.insert(key.path) }
                 continue
             }
             while cursor != "/", !changed.contains(cursor) {

@@ -156,26 +156,32 @@ final class Explorer: ObservableObject {
         automaticRefreshStatus = nil
         guard watchChanges else { return }
         monitor = FolderMonitor(store, since: since) { [weak self] events, lost in
-            guard let self, self.index?.url == store.url else { return }
-            var next = self.changes
-            var touched = [String]()
-            if let lost { next.overflow(lost) }
-            for (path, id) in events {
-                if self.acknowledged.contains(where: { id <= $0.value && DiskIndex.contained(path, in: $0.key) }) { continue }
-                next.add(path, id: id)
-                touched.append(path)
-                if self.automaticRefreshEnabled && !next.uncertain {
-                    self.autoQueue.add(path, root:store.root)
-                }
-            }
-            self.cleanup.changed(touched,index:store,lost:lost != nil || (next.uncertain && !self.changes.uncertain))
-            self.changes = next
-            if next.uncertain {
-                self.automaticRefreshStatus = "변경 알림 누락 · 수동 갱신 필요"
-                self.autoQueue = AutoRefreshQueue()
-            } else { self.scheduleAutomaticRefresh() }
+            self?.receiveChanges(events,lost:lost,for:store)
         }
         monitoring = monitor != nil
+    }
+
+    func receiveChanges(_ events: [(String,UInt64)], lost: UInt64?, for store: DiskIndex) {
+        guard index?.url == store.url else { return }
+        var next = changes
+        var touched = [String]()
+        if let lost { next.overflow(lost) }
+        for (path, id) in events {
+            if acknowledged.contains(where: { id <= $0.value && DiskIndex.contained(path, in: $0.key) }) { continue }
+            next.add(path, id: id)
+            touched.append(path)
+            if automaticRefreshEnabled && !next.uncertain {
+                autoQueue.add(path, root:store.root)
+            }
+        }
+        // The map keeps just 2,048 paths for display. Cleanup receives the
+        // entire batch, including paths that didn't fit into that list.
+        cleanup.changed(touched,index:store,lost:lost != nil)
+        changes = next
+        if next.uncertain {
+            automaticRefreshStatus = "변경 목록 불완전 · 수동 갱신 필요"
+            autoQueue = AutoRefreshQueue()
+        } else { scheduleAutomaticRefresh() }
     }
 
     func rescan() {
