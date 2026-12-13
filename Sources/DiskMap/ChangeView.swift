@@ -6,19 +6,23 @@ struct ChangeView: View {
     @ObservedObject var explorer: Explorer
     @Environment(\.dismiss) private var dismiss
     @State var pending: Bool
+    @State private var showingHistory = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Text("용량 변화").font(.title2.weight(.semibold))
                 Spacer()
-                Picker("보기", selection: $pending) {
-                    Text("최근 갱신 결과").tag(false)
-                    Text("변경 감지").tag(true)
-                }.pickerStyle(.segmented).labelsHidden().frame(width: 250)
+                Picker("보기", selection: Binding(get: { showingHistory ? 2 : (pending ? 1 : 0) }, set: {
+                    showingHistory = $0 == 2; pending = $0 == 1
+                })) {
+                    Text("최근 갱신").tag(0)
+                    Text("변경 감지").tag(1)
+                    Text("날짜별 기록").tag(2)
+                }.pickerStyle(.segmented).labelsHidden().frame(width: 304)
             }.padding(20)
             Divider()
-            if pending { events } else { comparison }
+            if showingHistory { history } else if pending { events } else { comparison }
             Divider()
             HStack {
                 if let index = explorer.index {
@@ -99,6 +103,59 @@ struct ChangeView: View {
             if data.path != explorer.index?.root {
                 Button("현재 폴더 갱신") { dismiss(); explorer.refreshItem(data.path) }
                     .disabled(explorer.scanning != nil)
+            }
+        }.padding(18)
+    }
+
+    private var history: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(verbatim: data.path).lineLimit(1).truncationMode(.middle).font(.headline)
+            if explorer.index?.root == data.path {
+                Text("오늘과 비교할 날짜에 모두 기록된 항목 중 용량이 달라진 폴더를 보여줍니다. 부분 갱신은 해당 범위만 반영합니다.")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if let root = explorer.index?.root {
+                HStack {
+                    Text("시작 폴더에서 상위 폴더별 증감을 비교할 수 있습니다.").font(.caption)
+                    Spacer()
+                    Button("시작 폴더로 이동") { dismiss(); explorer.show(root) }
+                }
+            }
+            if data.errors > 0 {
+                Text("읽지 못한 경로가 있어 실제 용량과 다를 수 있습니다.").font(.caption).foregroundStyle(.orange)
+            }
+            if data.details.historyChanges.isEmpty && data.details.history.isEmpty {
+                placeholder("아직 기록이 없습니다. 갱신할 때 시작 폴더와 바로 아래 폴더 최대 100개의 용량을 기록합니다.")
+            } else {
+                if data.details.historyChanges.isEmpty && data.path == explorer.index?.root {
+                    Text("어제·7일 전·30일 전 기록과 비교할 수 있는 변화가 없습니다.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                List {
+                    ForEach([1, 7, 30], id: \.self) { days in
+                        let items = data.details.historyChanges.filter { $0.days == days }.sorted { abs($0.delta) > abs($1.delta) }
+                        if !items.isEmpty {
+                            Section("\(days == 1 ? "어제" : "\(days)일 전") 대비 · \(items.count)개") {
+                                ForEach(items) { item in
+                                    HStack {
+                                        Text(verbatim: item.path == data.path ? "전체 용량" : baseName(item.path))
+                                            .fontWeight(item.path == data.path ? .semibold : .regular)
+                                            .lineLimit(1).help(item.path)
+                                        Spacer()
+                                        Text((item.delta > 0 ? "+" : "−") + byteText(abs(item.delta)))
+                                            .foregroundStyle(item.delta > 0 ? Color.orange : .teal).monospacedDigit()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !data.details.history.isEmpty {
+                        Section("날짜별 마지막 색인 용량") {
+                            ForEach(data.details.history.reversed()) { point in
+                                HStack { Text(point.day.formatted(date: .abbreviated, time: .omitted)); Spacer(); Text(byteText(point.bytes)).monospacedDigit() }
+                            }
+                        }
+                    }
+                }.listStyle(.plain)
             }
         }.padding(18)
     }

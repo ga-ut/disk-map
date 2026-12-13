@@ -10,7 +10,7 @@ let tileColors = [
 ]
 
 func byteText(_ bytes: Int64) -> String {
-    ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    bytes == 0 ? "0 B" : ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
 }
 
 struct MapView: NSViewRepresentable {
@@ -84,9 +84,45 @@ final class TileCanvas: NSView {
         }
     }
 
-    override func mouseDown(with event: NSEvent) {
+    private func hit(_ event: NSEvent) -> Int? {
         let point = convert(event.locationInWindow, from: nil)
-        guard let id = tiles.last(where: { $0.box.contains(point) })?.id else { return }
+        return tiles.last(where: { $0.box.contains(point) })?.id
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard let id = hit(event) else { explorer?.selected = nil; return }
         if event.clickCount == 2 { explorer?.enter(id) } else { explorer?.selected = id }
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        guard let id = hit(event), let explorer, let data, data.entries.indices.contains(id) else { return nil }
+        explorer.selected = id
+        let entry = data.entries[id]
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        func add(_ title: String, _ selector: Selector, enabled: Bool = true) {
+            let item = menu.addItem(withTitle: title, action: selector, keyEquivalent: "")
+            item.target = self
+            item.representedObject = entry
+            item.isEnabled = enabled
+        }
+        add("훑어보기", #selector(previewItem(_:)), enabled: entry.kind != kindLink)
+        add("Finder에서 보기", #selector(showItem(_:)))
+        add("선택 항목 갱신", #selector(refreshItem(_:)), enabled: !explorer.busy)
+        menu.addItem(.separator())
+        add("휴지통으로 이동…", #selector(trashItem(_:)), enabled: !explorer.busy && entry.kind != kindLink)
+        return menu
+    }
+    @objc private func previewItem(_ sender: NSMenuItem) {
+        if let entry = sender.representedObject as? MapEntry { explorer?.preview(entry) }
+    }
+    @objc private func showItem(_ sender: NSMenuItem) {
+        if let entry = sender.representedObject as? MapEntry { explorer?.reveal(entry.path) }
+    }
+    @objc private func refreshItem(_ sender: NSMenuItem) {
+        if let entry = sender.representedObject as? MapEntry { explorer?.refreshItem(entry.path) }
+    }
+    @objc private func trashItem(_ sender: NSMenuItem) {
+        if let entry = sender.representedObject as? MapEntry { explorer?.requestTrash(entry) }
     }
 }

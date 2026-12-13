@@ -1,11 +1,12 @@
 import SwiftUI
+import QuickLook
 import FSQScan
 
 @main
 struct DiskMapApp: App {
     @StateObject private var explorer = Explorer()
     var body: some Scene {
-        Window("Gaut Disk Map", id: "map") {
+        Window(Bundle.main.bundleIdentifier == "com.ga-ut.fsq.diskmap.dev" ? "Gaut Disk Map Dev" : "Gaut Disk Map", id: "map") {
             ExplorerView(explorer: explorer)
                 .onAppear(perform: explorer.launch)
         }
@@ -13,10 +14,31 @@ struct DiskMapApp: App {
         .commands {
             CommandGroup(after: .newItem) {
                 Button("폴더 열기…", action: explorer.choose).keyboardShortcut("o")
+                    .disabled(explorer.movingToTrash)
                 Button("선택 항목 또는 현재 폴더 갱신", action: explorer.rescan).keyboardShortcut("r")
-                    .disabled(explorer.snapshot == nil || explorer.scanning != nil)
+                    .disabled(explorer.snapshot == nil || explorer.busy)
+            }
+            CommandMenu("탐색") {
+                Button("뒤로", action: explorer.back).keyboardShortcut("[")
+                    .disabled(!explorer.canGoBack)
+                Button("앞으로", action: explorer.forward).keyboardShortcut("]")
+                    .disabled(!explorer.canGoForward)
                 Button("상위 폴더", action: explorer.up).keyboardShortcut(.upArrow, modifiers: .command)
                     .disabled(!explorer.canGoUp)
+                Divider()
+                Button("색인 검색…") { explorer.showingSearch = true }.keyboardShortcut("f")
+                    .disabled(explorer.snapshot == nil)
+                Button("훑어보기") {
+                    if let entry = explorer.selectedEntry { explorer.preview(entry) }
+                }.keyboardShortcut(.space, modifiers: [])
+                    .disabled(!explorer.canPreview)
+                Button("Finder에서 보기") { explorer.reveal() }
+                    .keyboardShortcut("r", modifiers: [.command, .shift])
+                    .disabled(explorer.snapshot == nil)
+                Button("휴지통으로 이동…") {
+                    if let entry = explorer.selectedEntry { explorer.requestTrash(entry) }
+                }.keyboardShortcut(.delete, modifiers: .command)
+                    .disabled(!explorer.canPreview || explorer.busy)
             }
         }
     }
@@ -25,6 +47,7 @@ struct DiskMapApp: App {
 struct ExplorerView: View {
     @ObservedObject var explorer: Explorer
     @State private var library = false
+    @State private var duplicates = false
     private enum ChangeTab: String, Identifiable {
         case comparison, events
         var id: String { rawValue }
@@ -66,17 +89,40 @@ struct ExplorerView: View {
         }
         .frame(minWidth: 740, minHeight: 470)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .quickLookPreview($explorer.previewURL)
         .toolbar {
+            ToolbarItemGroup(placement: .navigation) {
+                Button(action: explorer.back) { Label("뒤로", systemImage: "chevron.left") }
+                    .disabled(!explorer.canGoBack).help("뒤로 (⌘[)")
+                Button(action: explorer.forward) { Label("앞으로", systemImage: "chevron.right") }
+                    .disabled(!explorer.canGoForward).help("앞으로 (⌘])")
+            }
             ToolbarItemGroup {
+                Button { explorer.showingSearch = true } label: { Label("색인 검색", systemImage: "magnifyingglass") }
+                    .disabled(explorer.snapshot == nil).help("색인에서 파일·폴더 검색 (⌘F)")
+                Button { duplicates = true } label: { Label("중복 파일", systemImage: "doc.on.doc") }
+                    .disabled(explorer.snapshot == nil || explorer.busy).help("현재 폴더에서 중복 파일 찾기")
                 Button { library = true } label: { Label("저장된 색인", systemImage: "externaldrive") }
-                    .help("저장된 색인 관리")
+                    .disabled(explorer.movingToTrash).help("저장된 색인 관리")
                 Button { changes = .comparison } label: {
                     Label("용량 변화", systemImage: explorer.changes.isEmpty ? "chart.bar" : "chart.bar.fill")
                 }.disabled(explorer.snapshot == nil).help("이전 색인과 비교하고 변경된 항목 확인")
                 Button(action: explorer.choose) { Label("폴더 열기", systemImage: "folder.badge.plus") }
-                    .help("폴더 열기 (⌘O)")
+                    .disabled(explorer.movingToTrash).help("폴더 열기 (⌘O)")
                 Button(action: explorer.rescan) { Label("색인 갱신", systemImage: "arrow.clockwise") }
-                    .disabled(explorer.snapshot == nil || explorer.scanning != nil).help("선택 항목 또는 현재 폴더 갱신 (⌘R)")
+                    .disabled(explorer.snapshot == nil || explorer.busy).help("선택 항목 또는 현재 폴더 갱신 (⌘R)")
+            }
+        }
+        .sheet(isPresented: $explorer.showingSearch) {
+            if let index = explorer.index {
+                IndexSearchView(index: index) { hit in
+                    if hit.kind == kindDir { explorer.show(hit.path) } else { explorer.locate(hit.path) }
+                }
+            }
+        }
+        .sheet(isPresented: $duplicates) {
+            if let index = explorer.index, let data = explorer.snapshot {
+                DuplicateView(index: index, scope: data.path, onReveal: explorer.locate)
             }
         }
         .sheet(isPresented: $library) {
@@ -96,7 +142,16 @@ struct ExplorerView: View {
             } message: { store in
                 Text("기존 지도는 그대로 열어 둡니다. 계속하려면 다음 폴더를 다시 스캔하세요.\n" + store.root)
             }
-        .alert("스캔할 수 없습니다", isPresented: Binding(get: { explorer.failure != nil }, set: { if !$0 { explorer.failure = nil } })) {
+        .alert("휴지통으로 이동할까요?", isPresented: Binding(
+            get: { explorer.trashRequest != nil }, set: { if !$0 { explorer.trashRequest = nil } }),
+            presenting: explorer.trashRequest) { request in
+                Button("취소", role: .cancel) {}
+                Button("휴지통으로 이동", role: .destructive) { explorer.confirmTrash(request) }
+            } message: { request in
+                Text(verbatim: request.entry.path + (request.entry.kind == kindDir
+                     ? "\n\n이 폴더와 그 안의 모든 항목을 이동합니다." : "\n\n선택한 원본 파일을 이동합니다."))
+            }
+        .alert("작업을 완료할 수 없습니다", isPresented: Binding(get: { explorer.failure != nil }, set: { if !$0 { explorer.failure = nil } })) {
             Button("확인") { explorer.failure = nil }
         } message: { Text(explorer.failure ?? "") }
     }
@@ -157,7 +212,8 @@ struct ExplorerView: View {
                     HStack { Text("용량순").fontWeight(.semibold); Spacer(); Text("\(rows.count.formatted())개").foregroundStyle(.secondary) }
                         .padding(12)
                     Divider()
-                    List(rows, id: \.self, selection: $explorer.selected) { id in
+                    ScrollViewReader { proxy in
+                      List(rows, id: \.self, selection: $explorer.selected) { id in
                         let e = data.entries[id]
                         HStack(spacing: 7) {
                             Image(systemName: e.kind == kindDir ? "folder.fill" : (e.kind == kindLink ? "link" : "doc"))
@@ -175,10 +231,24 @@ struct ExplorerView: View {
                             }
                         }.tag(id)
                         .contextMenu {
+                            Button("훑어보기") { explorer.selected = id; explorer.preview(e) }
+                                .disabled(e.kind == kindLink)
+                            Button("Finder에서 보기") { explorer.reveal(e.path) }
                             Button(e.kind == kindDir ? "이 폴더와 하위 항목 갱신" : "이 파일 갱신") { explorer.refreshItem(e.path) }
-                                .disabled(explorer.scanning != nil)
+                                .disabled(explorer.busy)
+                            Divider()
+                            Button("휴지통으로 이동…", role: .destructive) {
+                                explorer.selected = id; explorer.requestTrash(e)
+                            }.disabled(e.kind == kindLink || explorer.busy)
                         }
-                    }.listStyle(.plain)
+                      }.listStyle(.plain)
+                        .onChange(of: explorer.selectedPath) { _ in
+                            if let id = explorer.selected, data.entries.indices.contains(id),
+                               data.entries[id].path == explorer.selectedPath {
+                                proxy.scrollTo(id)
+                            }
+                        }
+                    }
                     Divider()
                     detail(data)
                 }.frame(width: 278)
@@ -187,14 +257,14 @@ struct ExplorerView: View {
             HStack {
                 Text("면적 = 할당 용량").fontWeight(.medium)
                 Text("·").foregroundStyle(.secondary)
-                Text("두 번 클릭해 폴더 탐색").foregroundStyle(.secondary)
+                Text("두 번 클릭해 탐색 · ⌘F 검색").foregroundStyle(.secondary)
                 Spacer()
                 if explorer.index?.root == "/" { Text("시동 디스크 · 별도 마운트 제외").foregroundStyle(.secondary) }
                 if data.errors > 0 {
                     Text("전체 읽기 오류 \(data.errors)건").foregroundStyle(.orange)
                         .help(data.details.unknownErrors > 0 ? "이전 버전에서 기록한 오류는 전체 갱신 후 다시 집계됩니다." : "전체 색인에 남아 있는 읽기 오류")
                 }
-                Text(explorer.status).lineLimit(1)
+                Text(explorer.movingToTrash ? "휴지통으로 이동 중…" : explorer.status).lineLimit(1)
                 Button("용량 변화") { changes = .comparison }.buttonStyle(.link)
                 Text("이 폴더 확인 " + time(data.details.scanned)).lineLimit(1)
                     .help("마지막 전체 스캔 " + time(data.details.full) + "\n최근 갱신 " + (data.details.scope ?? "이전 버전") + " · " + time(data.lastIndexUpdate))
@@ -217,10 +287,20 @@ struct ExplorerView: View {
                 if let id, data.entries[id].kind == kindDir {
                     Button("폴더 탐색") { explorer.enter(id) }
                 }
-                Button("Finder에서 보기", action: explorer.reveal)
+                Button("Finder에서 보기") { explorer.reveal() }.help("Finder에서 보기 (⇧⌘R)")
             }
-            Button(id == nil ? "현재 폴더 갱신" : "선택 항목 갱신", action: explorer.rescan)
-                .disabled(explorer.scanning != nil)
+            HStack {
+                Button(id == nil ? "현재 폴더 갱신" : "선택 항목 갱신", action: explorer.rescan)
+                    .disabled(explorer.busy)
+                if let id, data.entries[id].kind != kindLink {
+                    Button { explorer.preview(data.entries[id]) } label: { Label("훑어보기", systemImage: "eye") }
+                        .labelStyle(.iconOnly).help("훑어보기 (스페이스바)")
+                    Spacer()
+                    Button { explorer.requestTrash(data.entries[id]) } label: {
+                        Label("휴지통으로 이동", systemImage: "trash")
+                    }.labelStyle(.iconOnly).disabled(explorer.busy).help("휴지통으로 이동 (⌘⌫)")
+                }
+            }
         }.padding(12)
     }
 }

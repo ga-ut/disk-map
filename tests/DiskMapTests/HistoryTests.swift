@@ -104,4 +104,63 @@ final class HistoryTests: XCTestCase {
         let values = reports.compactMap(\.fraction)
         XCTAssertEqual(values, values.sorted())
     }
+
+    func testHistoryRecordsBoundedRootFoldersAndSameDayUpsert() throws {
+        for n in 0..<110 { try fm.createDirectory(atPath: index.root + "/folder-\(n)", withIntermediateDirectories: false) }
+        try Data(repeating: 1, count: 4096).write(to: URL(fileURLWithPath: index.root + "/A/sample"))
+        try index.refresh(index.root)
+        try index.refresh(index.root)
+        let db = try Database(index.url, write: false)
+        let count = try Statement(db, "SELECT count(*) FROM map_history WHERE day=?")
+        count.bind(1, Int64(Calendar(identifier: .gregorian).startOfDay(for: Date()).timeIntervalSince1970))
+        XCTAssertTrue(try count.next())
+        XCTAssertEqual(count.int(0), 101)
+        let root = try Statement(db, "SELECT bytes FROM map_history WHERE path=?")
+        try root.bind(1, index.root)
+        XCTAssertTrue(try root.next())
+        XCTAssertEqual(root.int(0), try index.page(index.root).total)
+    }
+
+    func testPartialRefreshUpdatesAncestorAndDeletionAndCanRollback() throws {
+        let a = index.root + "/A"
+        let file = URL(fileURLWithPath: a + "/sub/large")
+        try Data(repeating: 2, count: 8192).write(to: file)
+        try index.refresh(index.root)
+        let db = try Database(index.url, write: false)
+        func historical(_ path: String) throws -> Int64 {
+            let row = try Statement(db, "SELECT bytes FROM map_history WHERE path=? ORDER BY day DESC LIMIT 1")
+            try row.bind(1, path); XCTAssertTrue(try row.next()); return row.int(0)
+        }
+        let before = try historical(index.root)
+        try Data(repeating: 3, count: 16384).write(to: file)
+        try index.refresh(a + "/sub")
+        XCTAssertEqual(try historical(index.root), try index.page(index.root).total)
+        XCTAssertGreaterThan(try historical(index.root), before)
+        try fm.removeItem(at: file)
+        var applying = false
+        XCTAssertThrowsError(try index.refresh(a + "/sub", progress: { if $0 == "변경 사항 적용 중" { applying = true } }, cancelled: { applying }))
+        XCTAssertEqual(try historical(index.root), try index.page(index.root).total)
+        try index.refresh(a + "/sub")
+        XCTAssertEqual(try historical(index.root), try index.page(index.root).total)
+    }
+
+    func testSparseHistoricalComparisonsAndLegacy() throws {
+        try index.refresh(index.root)
+        let db = try Database(index.url, write: true)
+        let insert = try Statement(db, "INSERT INTO map_history(day,path,bytes) VALUES(?,?,?) ON CONFLICT(day,path) DO UPDATE SET bytes=excluded.bytes")
+        let today = Int64(Calendar(identifier: .gregorian).startOfDay(for: Date()).timeIntervalSince1970)
+        for (days, value) in [(1, 100), (7, 80), (30, 50)] {
+            let prior = try XCTUnwrap(Calendar.current.date(byAdding: .day, value: -days, to: Date(timeIntervalSince1970: Double(today))))
+            insert.bind(1, Int64(prior.timeIntervalSince1970)); try insert.bind(2, index.root + "/A"); insert.bind(3, Int64(value)); try insert.run()
+        }
+        insert.bind(1, today); try insert.bind(2, index.root + "/A"); insert.bind(3, 200); try insert.run()
+        let page = try index.page(index.root)
+        XCTAssertTrue(page.details.historyChanges.contains { $0.path == index.root + "/A" && $0.days == 1 && $0.delta == 100 })
+        XCTAssertEqual(page.details.historyChanges.filter { $0.path == index.root + "/A" }.map(\.delta), [100, 120, 150])
+        XCTAssertFalse(page.details.historyChanges.contains { $0.path == index.root + "/B" })
+        try db.exec("DROP TABLE map_history")
+        XCTAssertNoThrow(try index.page(index.root))
+        XCTAssertTrue(try index.page(index.root).details.history.isEmpty)
+    }
+
 }

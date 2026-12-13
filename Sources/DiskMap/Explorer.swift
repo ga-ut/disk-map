@@ -30,6 +30,26 @@ final class Explorer: ObservableObject {
     @Published private(set) var changes = FolderChanges()
     @Published private(set) var monitoring = false
     @Published var rebuild: DiskIndex?
+    @Published var showingSearch = false
+    @Published var previewURL: URL?
+    @Published var trashRequest: TrashRequest?
+    @Published var movingToTrash = false
+
+    private struct Visit {
+        let path: String
+        let selection: String?
+    }
+    private enum Direction { case back, forward, visit }
+    @Published private var backStack: [Visit] = []
+    @Published private var forwardStack: [Visit] = []
+    var canGoBack: Bool { !backStack.isEmpty }
+    var canGoForward: Bool { !forwardStack.isEmpty }
+    var busy: Bool { scanning != nil || movingToTrash }
+    var canPreview: Bool { !showingSearch && selectedEntry.map { $0.kind != kindLink } == true }
+    var selectedEntry: MapEntry? {
+        guard let snapshot, let selected, snapshot.entries.indices.contains(selected) else { return nil }
+        return snapshot.entries[selected]
+    }
 
     init(directory: URL = DiskIndex.cacheDirectory, defaults: UserDefaults = .standard, watchChanges: Bool = true) {
         self.directory = directory
@@ -73,6 +93,7 @@ final class Explorer: ObservableObject {
     }
 
     func start(_ root: URL, independent: Bool = false) {
+        guard !movingToTrash else { return }
         do {
             let requested = try DiskIndex(root: root, directory: directory)
             failure = nil; rebuild = nil
@@ -119,12 +140,12 @@ final class Explorer: ObservableObject {
     }
 
     func rescan() {
-        guard let index, let selectedPath else { return }
+        guard let index, let selectedPath, !movingToTrash else { return }
         run(index, path: selectedPath, opening: false)
     }
 
     func refreshItem(_ path: String) {
-        guard let index, scanning == nil else { return }
+        guard let index, scanning == nil, !movingToTrash else { return }
         run(index, path: path, opening: false)
     }
 
@@ -148,6 +169,8 @@ final class Explorer: ObservableObject {
                     guard self.active === job else { return }
                     self.active = nil; self.scanning = nil
                     if opening {
+                        self.backStack = []; self.forwardStack = []
+                        self.previewURL = nil
                         self.index = store
                         self.snapshot = nil; self.selected = nil
                         self.defaults.set(store.root, forKey: "lastIndexedRoot")
@@ -172,8 +195,22 @@ final class Explorer: ObservableObject {
         }
     }
 
+    func back() {
+        if let target = backStack.last { navigate(target, direction: .back) }
+    }
+    func forward() {
+        if let target = forwardStack.last { navigate(target, direction: .forward) }
+    }
     func show(_ path: String) {
+        navigate(Visit(path: path, selection: nil), direction: .visit)
+    }
+    func locate(_ file: String) {
+        guard let index, file != index.root, DiskIndex.contained(file, in: index.root) else { return }
+        navigate(Visit(path: parentDir(file), selection: file), direction: .visit)
+    }
+    private func navigate(_ target: Visit, direction: Direction) {
         guard let index else { return }
+        let path = target.path
         reading?.cancel()
         let job = ScanJob()
         reading = job
@@ -185,7 +222,20 @@ final class Explorer: ObservableObject {
                 DispatchQueue.main.async {
                     guard self.reading === job, self.index?.url == index.url else { return }
                     self.reading = nil
-                    let selection = self.selected == nil ? nil : self.selectedPath
+                    let current = self.snapshot.map { Visit(path: $0.path, selection: self.selectedEntry?.path) }
+                    if direction == .back { _ = self.backStack.popLast() }
+                    if direction == .forward { _ = self.forwardStack.popLast() }
+                    if let current, current.path != page.path {
+                        if direction == .back {
+                            self.forwardStack.append(current)
+                        } else if !DiskIndex.contained(current.path, in: page.path) || path == page.path {
+                            self.backStack.append(current)
+                            if self.backStack.count > 100 { self.backStack.removeFirst() }
+                            if direction == .visit { self.forwardStack.removeAll() }
+                        }
+                    }
+                    let selection = target.selection ?? current?.selection
+                    self.previewURL = nil
                     self.selected = nil
                     self.snapshot = page; self.destination = page.path
                     self.defaults.set(page.path, forKey: "lastIndexedPage")
@@ -213,6 +263,9 @@ final class Explorer: ObservableObject {
         if entry.kind == kindDir { show(entry.path) } else { selected = id; reveal() }
     }
     func reveal() {
-        if let selectedPath { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: selectedPath)]) }
+        if let selectedPath { reveal(selectedPath) }
+    }
+    func reveal(_ path: String) {
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
     }
 }

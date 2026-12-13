@@ -3,6 +3,123 @@ import XCTest
 
 @MainActor
 final class ExplorerTests: XCTestCase {
+    func testSearchIsLiteralUnicodeBoundedAndOnlyUsesIndex() throws {
+        let f = try makeFixture()
+        defer { f.clean() }
+        let file = f.root.appendingPathComponent("alpha/한글%_!Report.TXT")
+        try Data([1,2]).write(to: file)
+        let store = try DiskIndex(root: f.root, directory: f.cache)
+        try store.refresh(store.root)
+        try FileManager.default.removeItem(at: file)
+        XCTAssertEqual(try store.search("한글%_!report.txt").map(\.path), [file.path])
+        XCTAssertEqual(try store.search("%").count, 1)
+        XCTAssertEqual(try store.search("_").count, 1)
+        XCTAssertEqual(try store.search("a", limit: 1).count, 1)
+        XCTAssertTrue(try store.search("").isEmpty)
+        XCTAssertThrowsError(try store.search("AB", cancelled: { true }))
+        try store.refresh(f.root.appendingPathComponent("alpha").path)
+        XCTAssertTrue(try store.search("report").isEmpty)
+    }
+
+    func testHistoryRestoresSelectionBranchesAndResetsPerMap() async throws {
+        let f = try makeFixture()
+        defer { f.clean() }
+        let ex = Explorer(directory: f.cache, defaults: f.defaults, watchChanges: false)
+        let root = f.root.path, alpha = root + "/alpha", beta = root + "/beta"
+        ex.start(f.root)
+        try await expect { ex.snapshot?.path == root }
+        ex.selected = try XCTUnwrap(ex.snapshot?.entries.firstIndex { $0.path == alpha })
+        ex.locate(beta + "/b")
+        try await expect { ex.selectedPath == beta + "/b" }
+        XCTAssertTrue(ex.canGoBack)
+        ex.back()
+        try await expect { ex.snapshot?.path == root && ex.selectedPath == alpha }
+        XCTAssertTrue(ex.canGoForward)
+        ex.forward()
+        try await expect { ex.selectedPath == beta + "/b" }
+        ex.back()
+        try await expect { ex.snapshot?.path == root }
+        ex.show(alpha)
+        try await expect { ex.snapshot?.path == alpha }
+        XCTAssertFalse(ex.canGoForward)
+        let previous = ex.snapshot
+        ex.refreshItem(alpha)
+        try await expect { ex.scanning == nil && ex.snapshot !== previous }
+        ex.back()
+        try await expect { ex.snapshot?.path == root }
+        XCTAssertFalse(ex.canGoBack)
+        ex.start(URL(fileURLWithPath: beta), independent: true)
+        try await expect { ex.index?.root == beta && ex.snapshot?.path == beta }
+        XCTAssertFalse(ex.canGoBack)
+        XCTAssertFalse(ex.canGoForward)
+    }
+
+    private func expect(_ condition: () -> Bool) async throws {
+        let ok = await waitUntil(condition)
+        XCTAssertTrue(ok)
+        if !ok { throw IndexUnavailable() }
+    }
+
+    func testTrashRequiresIdentityAndNeverFallsBackToRemoval() throws {
+        let f = try makeFixture()
+        defer { f.clean() }
+        let index = try DiskIndex(root: f.root, directory: f.cache)
+        let page = try index.page(index.root)
+        let folder = try XCTUnwrap(page.entries.first { $0.name == "alpha" })
+        let file = try XCTUnwrap(page.entries.first { $0.name == "a" })
+        let pending = try TrashRequest(store: index, entry: file)
+        XCTAssertThrowsError(try pending.perform { _ in throw CocoaError(.fileWriteNoPermission) })
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+        var seen: URL?
+        try pending.perform { seen = $0 }
+        XCTAssertEqual(seen?.path, file.path)
+        let dirRequest = try TrashRequest(store: index, entry: folder)
+        let saved = f.root.appendingPathComponent("saved")
+        try FileManager.default.moveItem(at: URL(fileURLWithPath: folder.path), to: saved)
+        try FileManager.default.createSymbolicLink(atPath: folder.path, withDestinationPath: saved.path)
+        XCTAssertThrowsError(try pending.perform { _ in XCTFail("Followed a link") })
+        XCTAssertThrowsError(try dirRequest.perform { _ in XCTFail("Moved a replaced directory") })
+        XCTAssertThrowsError(try TrashRequest(store: index, entry: file))
+    }
+
+    func testReplacedFileIsNotTrashedAndOldFolderNeedsRefresh() throws {
+        let f = try makeFixture()
+        defer { f.clean() }
+        let store = try DiskIndex(root: f.root, directory: f.cache)
+        let alpha = store.root + "/alpha"
+        let db = try Database(store.url, write: true)
+        try db.exec("UPDATE node SET dev=0,ino=0 WHERE name='alpha'")
+        let page = try store.page(store.root)
+        let old = try XCTUnwrap(page.entries.first { $0.path == alpha })
+        XCTAssertThrowsError(try TrashRequest(store: store, entry: old))
+        try store.refresh(alpha)
+        let updated = try store.page(store.root)
+        let directory = try XCTUnwrap(updated.entries.first { $0.path == alpha })
+        _ = try TrashRequest(store: store, entry: directory)
+        let file = try XCTUnwrap(updated.entries.first { $0.name == "a" })
+        let request = try TrashRequest(store: store, entry: file)
+        try Data([42]).write(to: URL(fileURLWithPath: file.path), options: .atomic)
+        XCTAssertThrowsError(try request.perform { _ in XCTFail("Moved a replacement file") })
+        XCTAssertThrowsError(try TrashRequest(store: store, entry: file))
+    }
+
+    func testPreviewAndCancelNeverChangeFile() async throws {
+        let f = try makeFixture()
+        defer { f.clean() }
+        let ex = Explorer(directory: f.cache, defaults: f.defaults, watchChanges: false)
+        ex.start(f.root)
+        try await expect { ex.snapshot != nil }
+        let file = try XCTUnwrap(ex.snapshot?.entries.first { $0.name == "a" })
+        ex.preview(file)
+        XCTAssertEqual(ex.previewURL?.path, file.path)
+        ex.preview(file)
+        XCTAssertNil(ex.previewURL)
+        ex.requestTrash(file)
+        XCTAssertNotNil(ex.trashRequest)
+        ex.trashRequest = nil
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+    }
+
     func testAsynchronousReloadKeepsLatestSelection() async throws {
         let fixture = try makeFixture()
         defer { fixture.clean() }

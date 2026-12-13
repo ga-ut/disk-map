@@ -33,6 +33,8 @@ struct MapEntry {
     let path: String
     let kind: UInt8
     let bytes: Int64
+    let device: Int64
+    let inode: Int64
     var child = -1
 }
 
@@ -55,7 +57,7 @@ final class DiskSnapshot {
         lastIndexUpdate = Date(timeIntervalSince1970: Double(header.int(3)))
         errors = Int(header.int(4))
         details = try MapDetails(db, path: path, legacyErrors: errors)
-        let columns = "SELECT id,name,kind,bytes FROM node WHERE parent=?"
+        let columns = "SELECT id,name,kind,bytes,dev,ino FROM node WHERE parent=?"
         let all = try Statement(db, columns + " ORDER BY bytes DESC,name")
         let visible = try Statement(db, columns + " AND bytes>0 ORDER BY bytes DESC,name")
         func load(_ parent: Int64, _ prefix: String, level: Int) throws -> Int {
@@ -66,7 +68,8 @@ final class DiskSnapshot {
             var nested: [(Int, Int64)] = []
             while try query.next() {
                 let row = entries.count, kind = UInt8(query.int(2)), bytes = query.int(3), name = query.text(1)
-                entries.append(MapEntry(name: name, path: joinPath(prefix, name), kind: kind, bytes: bytes))
+                entries.append(MapEntry(name: name, path: joinPath(prefix, name), kind: kind, bytes: bytes,
+                                        device: query.int(4), inode: query.int(5)))
                 children[group].append(row)
                 if kind == kindDir && level < 2 && bytes > 0 && bytes >= total / 1000 {
                     nested.append((row, query.int(0)))

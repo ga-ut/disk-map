@@ -204,7 +204,7 @@ struct DiskIndex {
                 let total = tree.entries.count + 1
                 let started = DispatchTime.now().uptimeNanoseconds
                 var lastUpdate = started
-                try writer.insert(tree, parent: parent, root: path == root, cancelled: cancelled) { processed in
+                try writer.insert(tree, parent: parent, root: path == root, folderInfo: st, cancelled: cancelled) { processed in
                     let now = DispatchTime.now().uptimeNanoseconds
                     guard now - lastUpdate >= 400_000_000 || processed == total else { return }
                     lastUpdate = now
@@ -287,17 +287,23 @@ private final class IndexWriter {
         return sqlite3_last_insert_rowid(db.handle)
     }
 
-    func insert(_ tree: ScanResult, parent: Int64, root: Bool, cancelled: () -> Bool,
+    func insert(_ tree: ScanResult, parent: Int64, root: Bool, folderInfo: stat, cancelled: () -> Bool,
                 progress: (Int) -> Void) throws {
         let totals = tree.totals()
         var counts = [Int64](repeating: 1, count: tree.dirs.count)
         for i in counts.indices.reversed() where i > 0 { counts[Int(tree.dirParent[i])] += counts[i] }
         var ids = [Int64](repeating: 0, count: counts.count)
+        // Reuse the directory entry's identity from getattrlistbulk. No per-folder stat pass.
+        for (offset, entry) in tree.entries.enumerated() where entry.child >= 0 {
+            ids[Int(entry.child)] = Int64(offset)
+        }
         var processed = 0
         for i in ids.indices {
             if i.isMultiple(of: 2048), cancelled() { throw CancellationError() }
+            let source = i == 0 ? nil : tree.entries[Int(ids[i])]
             ids[i] = try add(parent: i == 0 ? parent : ids[Int(tree.dirParent[i])], name: root && i == 0 ? "" : baseName(tree.dirs[i]),
-                             kind: kindDir, bytes: totals.alloc[i], files: totals.files[i], folders: counts[i])
+                             kind: kindDir, bytes: totals.alloc[i], files: totals.files[i], folders: counts[i],
+                             device: source?.device ?? folderInfo.st_dev, inode: source?.inode ?? folderInfo.st_ino)
             processed += 1
             if processed.isMultiple(of: 256) || processed == tree.entries.count + 1 { progress(processed) }
         }
