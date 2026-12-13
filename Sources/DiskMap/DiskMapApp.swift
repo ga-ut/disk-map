@@ -5,9 +5,11 @@ import FSQScan
 @main
 struct DiskMapApp: App {
     @StateObject private var explorer = Explorer()
+    @StateObject private var monitor = SpaceMonitor()
     var body: some Scene {
         Window(Bundle.main.bundleIdentifier == "com.ga-ut.fsq.diskmap.dev" ? "Gaut Disk Map Dev" : "Gaut Disk Map", id: "map") {
             ExplorerView(explorer: explorer)
+                .environmentObject(monitor)
                 .onAppear(perform: explorer.launch)
         }
         .defaultSize(width: 1060, height: 690)
@@ -28,6 +30,10 @@ struct DiskMapApp: App {
                 Divider()
                 Button("색인 검색…") { explorer.showingSearch = true }.keyboardShortcut("f")
                     .disabled(explorer.snapshot == nil)
+                Button("스마트 정리…") { explorer.showingCleanup = true }
+                    .keyboardShortcut("k", modifiers: [.command, .shift])
+                    .disabled(explorer.snapshot == nil || explorer.busy)
+                Button("디스크 상태 및 알림…") { explorer.showingReceipt = true }
                 Button("훑어보기") {
                     if let entry = explorer.selectedEntry { explorer.preview(entry) }
                 }.keyboardShortcut(.space, modifiers: [])
@@ -41,11 +47,18 @@ struct DiskMapApp: App {
                     .disabled(!explorer.canPreview || explorer.busy)
             }
         }
+        MenuBarExtra(isInserted: Binding(get: { monitor.enabled }, set: monitor.setEnabled)) {
+            SpaceMenu(monitor: monitor)
+        } label: {
+            Image(systemName: monitor.low ? "exclamationmark.triangle.fill" : "internaldrive")
+                .accessibilityLabel("Gaut Disk Map")
+        }
     }
 }
 
 struct ExplorerView: View {
     @ObservedObject var explorer: Explorer
+    @EnvironmentObject private var monitor: SpaceMonitor
     @State private var library = false
     @State private var duplicates = false
     private enum ChangeTab: String, Identifiable {
@@ -54,8 +67,15 @@ struct ExplorerView: View {
     }
     @State private var changes: ChangeTab?
 
-    var body: some View {
+    private var content: some View {
         VStack(spacing: 0) {
+            if monitor.low, let sample = monitor.reading {
+                HStack {
+                    Label("시동 디스크 여유 공간 \(byteText(sample.free))", systemImage: "exclamationmark.triangle.fill")
+                    Spacer()
+                    Button("디스크 상태") { explorer.showingReceipt = true }
+                }.padding(10).background(.orange.opacity(0.13))
+            }
             if let data = explorer.snapshot {
                 browser(data)
                 if let target = explorer.scanning {
@@ -90,7 +110,10 @@ struct ExplorerView: View {
         .frame(minWidth: 740, minHeight: 470)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .quickLookPreview($explorer.previewURL)
-        .toolbar {
+    }
+
+    private var tools: some View {
+        content.toolbar {
             ToolbarItemGroup(placement: .navigation) {
                 Button(action: explorer.back) { Label("뒤로", systemImage: "chevron.left") }
                     .disabled(!explorer.canGoBack).help("뒤로 (⌘[)")
@@ -98,6 +121,9 @@ struct ExplorerView: View {
                     .disabled(!explorer.canGoForward).help("앞으로 (⌘])")
             }
             ToolbarItemGroup {
+                Button { explorer.showingCleanup = true } label: {
+                    HStack(spacing: 5) { Image(systemName: "sparkles"); Text("스마트 정리") }
+                }.disabled(explorer.snapshot == nil || explorer.busy).help("스마트 정리 및 개발 프로젝트 분석 (⇧⌘K)")
                 Button { explorer.showingSearch = true } label: { Label("색인 검색", systemImage: "magnifyingglass") }
                     .disabled(explorer.snapshot == nil).help("색인에서 파일·폴더 검색 (⌘F)")
                 Button { duplicates = true } label: { Label("중복 파일", systemImage: "doc.on.doc") }
@@ -112,6 +138,21 @@ struct ExplorerView: View {
                 Button(action: explorer.rescan) { Label("색인 갱신", systemImage: "arrow.clockwise") }
                     .disabled(explorer.snapshot == nil || explorer.busy).help("선택 항목 또는 현재 폴더 갱신 (⌘R)")
             }
+        }
+    }
+
+    private var sheets: some View {
+        tools.sheet(isPresented: $explorer.showingCleanup) {
+            if let store = explorer.index, let data = explorer.snapshot {
+                CleanupView(store: store, data: data, explorer: explorer, monitor: monitor)
+            }
+        }
+        .sheet(isPresented: $explorer.showingReceipt) {
+            VStack(alignment: .leading, spacing: 18) {
+                Text("디스크 상태 및 알림").font(.title2.weight(.semibold))
+                SpacePanel(monitor: monitor, receipt: explorer.lastMove)
+                HStack { Spacer(); Button("닫기") { explorer.showingReceipt = false }.keyboardShortcut(.cancelAction) }
+            }.padding(22).frame(width: 540)
         }
         .sheet(isPresented: $explorer.showingSearch) {
             if let index = explorer.index {
@@ -134,7 +175,10 @@ struct ExplorerView: View {
         .sheet(item: $changes) { tab in
             if let data = explorer.snapshot { ChangeView(data: data, explorer: explorer, pending: tab == .events) }
         }
-        .alert("저장한 색인을 사용할 수 없습니다", isPresented: Binding(
+    }
+
+    var body: some View {
+        sheets.alert("저장한 색인을 사용할 수 없습니다", isPresented: Binding(
             get: { explorer.rebuild != nil }, set: { if !$0 { explorer.rebuild = nil } }),
             presenting: explorer.rebuild) { store in
                 Button("전체 색인 다시 만들기") { explorer.rebuildIndex(store) }

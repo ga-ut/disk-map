@@ -190,6 +190,13 @@ struct DiskIndex {
             progress("색인 저장 중")
             timing.prepare(total: (tree?.entries.count ?? 0) + 1, replacing: old != nil)
             let history = try MapHistory(db, store: self, scope: path, old: old)
+            try db.exec("CREATE TABLE IF NOT EXISTS project_activity(path TEXT PRIMARY KEY,modified INTEGER NOT NULL)")
+            if path == root {
+                try db.exec("DELETE FROM project_activity")
+            } else {
+                let clear = try Statement(db, "DELETE FROM project_activity WHERE path=? OR (path>=? AND path<?)")
+                try clear.bind(1,path); try clear.bind(2,path + "/"); try clear.bind(3,path + "0"); try clear.run()
+            }
             let writer = try IndexWriter(db)
             if bulk {
                 try db.exec("DROP INDEX IF EXISTS by_name; DROP INDEX IF EXISTS identity; DELETE FROM node")
@@ -223,6 +230,16 @@ struct DiskIndex {
                 try db.exec("CREATE UNIQUE INDEX by_name ON node(parent,name); CREATE INDEX identity ON node(dev,ino) WHERE ino!=0")
             }
             if !writer.links.isEmpty { timing.phase("하드 링크 용량 확인 중", remaining: 0.09) }
+            if path != root {
+                let stamp = try Statement(db, "UPDATE project_activity SET modified=max(modified,?) WHERE path=?")
+                let newest = writer.latestModification ?? (exists ? Int64(st.st_mtimespec.tv_sec) : Int64(Date().timeIntervalSince1970))
+                var ancestor = parentDir(path)
+                while Self.contained(ancestor,in:root) {
+                    stamp.bind(1,newest); try stamp.bind(2,ancestor); try stamp.run()
+                    if ancestor == root { break }
+                    ancestor = parentDir(ancestor)
+                }
+            }
             try writer.settleLinks(root: root, recheck: !bulk, cancelled: cancelled)
             try history.finish(self, errors: tree?.errorPaths ?? [])
             try timing.learn(db)
@@ -287,6 +304,7 @@ private final class IndexWriter {
         return sqlite3_last_insert_rowid(db.handle)
     }
 
+    private(set) var latestModification: Int64?
     func insert(_ tree: ScanResult, parent: Int64, root: Bool, folderInfo: stat, cancelled: () -> Bool,
                 progress: (Int) -> Void) throws {
         let totals = tree.totals()
@@ -294,8 +312,22 @@ private final class IndexWriter {
         for i in counts.indices.reversed() where i > 0 { counts[Int(tree.dirParent[i])] += counts[i] }
         var ids = [Int64](repeating: 0, count: counts.count)
         // Reuse the directory entry's identity from getattrlistbulk. No per-folder stat pass.
-        for (offset, entry) in tree.entries.enumerated() where entry.child >= 0 {
-            ids[Int(entry.child)] = Int64(offset)
+        var modified = tree.dirMtime, repositories = [Int]()
+        for (offset, entry) in tree.entries.enumerated() {
+            if offset.isMultiple(of: 8192), cancelled() { throw CancellationError() }
+            if entry.child >= 0 { ids[Int(entry.child)] = Int64(offset) }
+            let dir = Int(entry.dir)
+            if entry.mtime > modified[dir] { modified[dir] = entry.mtime }
+            if entry.name == ".git" && entry.kind != kindLink { repositories.append(dir) }
+        }
+        for i in modified.indices.reversed() where i > 0 {
+            let parent = Int(tree.dirParent[i])
+            if modified[i] > modified[parent] { modified[parent] = modified[i] }
+        }
+        latestModification = modified.first
+        let activity = try Statement(db, "INSERT OR REPLACE INTO project_activity VALUES(?,?)")
+        for i in repositories {
+            try activity.bind(1,tree.dirs[i]); activity.bind(2,modified[i]); try activity.run()
         }
         var processed = 0
         for i in ids.indices {

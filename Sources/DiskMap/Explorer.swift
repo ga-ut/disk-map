@@ -34,6 +34,9 @@ final class Explorer: ObservableObject {
     @Published var previewURL: URL?
     @Published var trashRequest: TrashRequest?
     @Published var movingToTrash = false
+    @Published var lastMove: SpaceReceipt?
+    @Published var showingReceipt = false
+    @Published var showingCleanup = false
 
     private struct Visit {
         let path: String

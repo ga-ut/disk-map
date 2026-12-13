@@ -7,6 +7,8 @@ struct SizeChange: Identifiable {
     let after: Int64
     let removed: Bool
     let folder: Bool
+    var reason: GrowthReason = .measured
+    var regrew = false
     var delta: Int64 { after - before }
     var id: String { path }
 }
@@ -17,13 +19,12 @@ struct MapHistory {
     let root: String
     let scope: String
     private let db: Database
-    private let previous: [String: Item]
+    private let previous: GrowthSample
+    private let priorCoverage: GrowthCoverage
+    private let priorAncestors: [String: Int64]
     private let hadBaseline: Bool
     private let unknownErrors: Int64
-    private struct Item {
-        let bytes: Int64
-        let folder: Bool
-    }
+    static let nestedLimit = 256
 
     init(_ db: Database, store: DiskIndex, scope: String, old: Int64?) throws {
         self.db = db
@@ -33,34 +34,24 @@ struct MapHistory {
         CREATE TABLE IF NOT EXISTS map_info(path TEXT PRIMARY KEY, scope TEXT, compared INTEGER, unknown_errors INTEGER);
         CREATE TABLE IF NOT EXISTS checked(path TEXT PRIMARY KEY, ms INTEGER);
         CREATE TABLE IF NOT EXISTS read_errors(path TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS read_errors_path ON read_errors(path);
         CREATE TABLE IF NOT EXISTS changes(path TEXT PRIMARY KEY, before INTEGER, after INTEGER, removed INTEGER, folder INTEGER);
         CREATE TABLE IF NOT EXISTS map_history(day INTEGER NOT NULL, path TEXT NOT NULL, bytes INTEGER NOT NULL, PRIMARY KEY(day,path));
         CREATE INDEX IF NOT EXISTS map_history_path_day ON map_history(path,day);
+        CREATE TABLE IF NOT EXISTS growth_changes(path TEXT PRIMARY KEY, reason INTEGER, regrew INTEGER);
+        CREATE TABLE IF NOT EXISTS growth_day(day INTEGER, path TEXT, status INTEGER, dropped INTEGER, regrew INTEGER, PRIMARY KEY(day,path));
+        CREATE INDEX IF NOT EXISTS growth_drops ON growth_day(path,day) WHERE dropped=1;
         """)
         let status = try Statement(db, """
             SELECT COALESCE((SELECT unknown_errors FROM map_info LIMIT 1),errors) FROM state
             WHERE EXISTS(SELECT 1 FROM node WHERE id=1 AND parent=0)
             """)
         hadBaseline = try status.next()
-        unknownErrors = hadBaseline && scope != store.root ? status.int(0) : 0
-        previous = hadBaseline ? try Self.items(db, scope, old) : [:]
-    }
-
-    // Compare the scanned item and immediate folders. An individual file refresh
-    // stays O(path depth), even in directories that contain millions of siblings.
-    private static func items(_ db: Database, _ scope: String, _ id: Int64?) throws -> [String: Item] {
-        guard let id else { return [:] }
-        let row = try Statement(db, "SELECT bytes,kind,folders FROM node WHERE id=?")
-        row.bind(1, id)
-        guard try row.next() else { return [:] }
-        var items = [scope: Item(bytes: row.int(0), folder: row.int(1) == Int64(kindDir))]
-        guard row.int(2) > 1 else { return items }
-        let children = try Statement(db, "SELECT name,bytes FROM node WHERE parent=? AND kind=?")
-        children.bind(1, id); children.bind(2, Int64(kindDir))
-        while try children.next() {
-            items[joinPath(scope, children.text(0))] = Item(bytes: children.int(1), folder: true)
-        }
-        return items
+        let unknown = hadBaseline ? status.int(0) : 0
+        unknownErrors = scope != store.root ? unknown : 0
+        priorCoverage = try GrowthCoverage(db, root: store.root, scope: scope, unknown: unknown > 0)
+        previous = try GrowthSample(db, scope, hadBaseline ? old : nil)
+        priorAncestors = try GrowthSample.ancestors(db, store: store, scope: scope)
     }
 
     func finish(_ store: DiskIndex, errors: [String], now: Date = Date()) throws {
@@ -84,75 +75,145 @@ struct MapHistory {
         for path in errors { try failed.bind(1, path); try failed.run() }
         let stamp = try Statement(db, "UPDATE state SET updated=?, errors=?+(SELECT count(*) FROM read_errors)")
         stamp.bind(1, Int64(now.timeIntervalSince1970)); stamp.bind(2, unknownErrors); try stamp.run()
-        try db.exec("DELETE FROM map_info; DELETE FROM changes")
+        try db.exec("DELETE FROM map_info; DELETE FROM changes; DELETE FROM growth_changes")
         let info = try Statement(db, "INSERT INTO map_info VALUES(?,?,?,?)")
         try info.bind(1, root); try info.bind(2, scope)
         info.bind(3, hadBaseline ? 1 : 0); info.bind(4, unknownErrors); try info.run()
-        let current = try Self.items(db, scope, id)
-        try saveDay(store, current: current, now: now)
-        guard hadBaseline else { return }
+
+        var old = previous
+        var current = try GrowthSample(db, scope, id)
+        if hadBaseline && previous.limited {
+            // The writer is still in its WAL transaction. A short-lived reader
+            // can resolve paths that entered the sample against the committed map.
+            let committed = try Database(store.url, write: false)
+            for path in current.items.keys where old.items[path] == nil && parentDir(path) != scope {
+                try old.resolve(path, store: store, db: committed)
+            }
+        }
+        if current.limited {
+            for path in old.items.keys where current.items[path] == nil && parentDir(path) != scope {
+                try current.resolve(path, store: store, db: db)
+            }
+        }
+        let coverage = try GrowthCoverage(db, root: root, scope: scope, unknown: unknownErrors > 0)
+        var changes = [String: SizeChange]()
+        if hadBaseline {
+            for path in Set(old.items.keys).union(current.items.keys) {
+                let before = old.items[path], after = current.items[path]
+                let earlier = priorCoverage.status(path, present: before != nil)
+                let later = coverage.status(path, present: after != nil)
+                let reason = GrowthReason.comparison(before: earlier, after: later)
+                guard before?.bytes != after?.bytes || earlier != later else { continue }
+                changes[path] = SizeChange(path: path, before: before?.bytes ?? 0, after: after?.bytes ?? 0,
+                    removed: after == nil, folder: (after ?? before)?.folder == true, reason: reason)
+            }
+        }
+        try saveDay(store, current: current.items, coverage: coverage, changes: changes, now: now)
+        guard !changes.isEmpty else { return }
         let change = try Statement(db, "INSERT INTO changes VALUES(?,?,?,?,?)")
-        for path in Set(previous.keys).union(current.keys) {
-            let before = previous[path]?.bytes ?? 0, after = current[path]?.bytes ?? 0
-            guard before != after else { continue }
-            try change.bind(1, path); change.bind(2, before); change.bind(3, after)
-            change.bind(4, current[path] == nil ? 1 : 0)
-            change.bind(5, (current[path] ?? previous[path])?.folder == true ? 1 : 0)
+        let detail = try Statement(db, """
+            INSERT INTO growth_changes VALUES(?,?,? AND EXISTS(
+                SELECT 1 FROM growth_day WHERE path=? AND day>=? AND day<=? AND dropped=1
+            ))
+            """)
+        let day = Calendar.current.startOfDay(for: now)
+        let threshold = Calendar.current.date(byAdding: .day, value: -30, to: day) ?? day
+        for item in changes.values {
+            try change.bind(1, item.path); change.bind(2, item.before); change.bind(3, item.after)
+            change.bind(4, item.removed ? 1 : 0); change.bind(5, item.folder ? 1 : 0)
             try change.run()
+            try detail.bind(1, item.path); detail.bind(2, item.reason.rawValue)
+            detail.bind(3, item.reason.comparable && item.delta > 0 ? 1 : 0)
+            try detail.bind(4, item.path); detail.bind(5, Int64(threshold.timeIntervalSince1970))
+            detail.bind(6, Int64(day.timeIntervalSince1970)); try detail.run()
         }
     }
 
-    private func saveDay(_ store: DiskIndex, current: [String: Item], now: Date) throws {
+    private func saveDay(_ store: DiskIndex, current: [String: GrowthItem], coverage: GrowthCoverage,
+                         changes: [String: SizeChange], now: Date) throws {
         let calendar = Calendar.current
         let day = calendar.startOfDay(for: now)
         let stamp = Int64(day.timeIntervalSince1970)
         if let cutoff = calendar.date(byAdding: .day, value: -399, to: day) {
-            let prune = try Statement(db, "DELETE FROM map_history WHERE day < ?")
-            prune.bind(1, Int64(cutoff.timeIntervalSince1970)); try prune.run()
+            for table in ["map_history", "growth_day"] {
+                let prune = try Statement(db, "DELETE FROM \(table) WHERE day < ?")
+                prune.bind(1, Int64(cutoff.timeIntervalSince1970)); try prune.run()
+            }
         }
-        let save = try Statement(db, """
-            INSERT INTO map_history(day,path,bytes) VALUES(?,?,?)
-            ON CONFLICT(day,path) DO UPDATE SET bytes=excluded.bytes
+        var samples = current.filter { $0.value.folder }.mapValues(\.bytes)
+        for item in changes.values where item.removed && item.folder { samples[item.path] = 0 }
+        let ancestors = try GrowthSample.ancestors(db, store: store, scope: scope)
+        samples.merge(ancestors) { _, settled in settled }
+        let today = try Statement(db, """
+            SELECT m.path,g.dropped,g.regrew,g.status FROM map_history m
+            LEFT JOIN growth_day g ON g.path=m.path AND g.day=m.day WHERE m.day=?
             """)
-        func record(_ path: String, _ bytes: Int64) throws {
+        today.bind(1, stamp)
+        var reserved = Set<String>(), drops = Set<String>(), regrowth = Set<String>()
+        var removed = Set<String>()
+        while try today.next() {
+            let path = today.text(0)
+            if today.int(1) != 0 { drops.insert(path) }
+            if today.int(2) != 0 { regrowth.insert(path) }
+            if !DiskIndex.contained(path, in: scope) {
+                reserved.insert(path)
+            } else if today.int(3) == GrowthReason.removed.rawValue, samples[path] == nil,
+                      try store.node(path, in: db) == nil {
+                // A second scan of the same day must not erase the observed
+                // drop to zero when a cleanup removed a directory entirely.
+                samples[path] = 0
+                removed.insert(path)
+            }
+        }
+        for table in ["map_history", "growth_day"] {
+            let clear = try Statement(db, scope == root ? "DELETE FROM \(table) WHERE day=?" :
+                "DELETE FROM \(table) WHERE day=? AND (path=? OR (path>=? AND path<?))")
+            clear.bind(1, stamp)
+            if scope != root {
+                try clear.bind(2, scope); try clear.bind(3, scope + "/"); try clear.bind(4, scope + "0")
+            }
+            try clear.run()
+        }
+        let save = try Statement(db, "INSERT OR REPLACE INTO map_history(day,path,bytes) VALUES(?,?,?)")
+        let mark = try Statement(db, "INSERT OR REPLACE INTO growth_day VALUES(?,?,?,?,?)")
+        let priorDrop = try Statement(db, "SELECT 1 FROM growth_day WHERE path=? AND day>=? AND day<? AND dropped=1 LIMIT 1")
+        let threshold = calendar.date(byAdding: .day, value: -30, to: day) ?? day
+        priorDrop.bind(2, Int64(threshold.timeIntervalSince1970)); priorDrop.bind(3, stamp)
+        var top = reserved.filter { $0 != root && parentDir($0) == root }.count
+        var nested = reserved.count - top - (reserved.contains(root) ? 1 : 0)
+        let ordered = samples.sorted {
+            let a = changes[$0.key]?.delta.magnitude ?? 0, b = changes[$1.key]?.delta.magnitude ?? 0
+            let firstTop = parentDir($0.key) == root, secondTop = parentDir($1.key) == root
+            if firstTop != secondTop { return firstTop }
+            if !firstTop && a != b { return a > b }
+            return $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value
+        }
+        for (path, bytes) in ordered {
+            let change = changes[path]
+            if path != root && !reserved.contains(path) {
+                if parentDir(path) == root {
+                    guard top < 100 else { continue }
+                    top += 1
+                } else {
+                    guard nested < Self.nestedLimit, bytes > 0 || change != nil || drops.contains(path) else { continue }
+                    nested += 1
+                }
+            }
+            let status = coverage.status(path, present: change?.removed != true && !removed.contains(path))
+            var delta = change?.reason.comparable == true ? change?.delta ?? 0 : 0
+            if let before = priorAncestors[path], status == .measured,
+               priorCoverage.status(path, present: true) == .measured {
+                delta = bytes - before
+            }
+            if delta > 0 {
+                priorDrop.reset(); try priorDrop.bind(1, path)
+                if try priorDrop.next() || drops.contains(path) { regrowth.insert(path) }
+            }
             save.bind(1, stamp); try save.bind(2, path); save.bind(3, bytes); try save.run()
-        }
-        if scope == root {
-            // A new full observation replaces today's partial samples, including stale names.
-            let clear = try Statement(db, "DELETE FROM map_history WHERE day=?")
-            clear.bind(1, stamp); try clear.run()
-            try record(root, current[root]?.bytes ?? 0)
-            let children = current.filter { $0.key != root && $0.value.folder }.sorted {
-                $0.value.bytes == $1.value.bytes ? $0.key < $1.key : $0.value.bytes > $1.value.bytes
-            }
-            for (path, item) in children.prefix(100) { try record(path, item.bytes) }
-            // Retain observed removals when there is room. Absence from the top 100
-            // alone is never taken to mean that a folder has disappeared.
-            if children.count < 100 {
-                let removed = previous.filter { $0.value.folder && current[$0.key] == nil }
-                for path in removed.keys.sorted().prefix(100 - children.count) { try record(path, 0) }
-            }
-            return
-        }
-
-        // Read the actual totals after hard-link reconciliation. A one-file refresh
-        // must not scan all the siblings or manufacture measurements for other folders.
-        let total = try Statement(db, "SELECT bytes FROM node WHERE id=1")
-        guard try total.next() else { throw IndexUnavailable() }
-        try record(root, total.int(0))
-        guard let name = scope.dropFirst(root.count).split(separator: "/").first else { return }
-        let top = joinPath(root, String(name))
-        let capacity = try Statement(db, """
-            SELECT count(*), count(CASE WHEN path=? THEN 1 END) FROM map_history WHERE day=?
-            """)
-        try capacity.bind(1, top); capacity.bind(2, stamp)
-        guard try capacity.next(), capacity.int(0) < 101 || capacity.int(1) > 0 else { return }
-        if let id = try store.node(top, in: db) {
-            let row = try Statement(db, "SELECT bytes,kind FROM node WHERE id=?")
-            row.bind(1, id)
-            if try row.next(), row.int(1) == Int64(kindDir) { try record(top, row.int(0)) }
-        } else if previous[top]?.folder == true {
-            try record(top, 0)
+            mark.bind(1, stamp); try mark.bind(2, path); mark.bind(3, status.rawValue)
+            mark.bind(4, delta < 0 || drops.contains(path) ? 1 : 0)
+            mark.bind(5, regrowth.contains(path) ? 1 : 0)
+            try mark.run()
         }
     }
 }
@@ -176,29 +237,7 @@ struct MapDetails {
         let root = info.text(0)
         scope = info.text(1); compared = info.int(2) != 0; unknownErrors = Int(info.int(3))
         if try Statement(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='map_history'").next() {
-            let points = try Statement(db, "SELECT day,bytes FROM map_history WHERE path=? ORDER BY day DESC LIMIT 31")
-            try points.bind(1, path)
-            while try points.next() { history.append(HistoryPoint(day: Date(timeIntervalSince1970: Double(points.int(0))), bytes: points.int(1))) }
-            history.reverse()
-            if path == root {
-                let calendar = Calendar.current
-                let today = calendar.startOfDay(for: Date())
-                let compare = try Statement(db, """
-                    SELECT old.path, current.bytes-old.bytes FROM map_history old
-                    JOIN map_history current ON current.path=old.path AND current.day=?
-                    WHERE old.day=? AND current.bytes!=old.bytes
-                    ORDER BY abs(current.bytes-old.bytes) DESC, old.path
-                    """)
-                for days in [1, 7, 30] {
-                    guard let prior = calendar.date(byAdding: .day, value: -days, to: today) else { continue }
-                    compare.reset()
-                    compare.bind(1, Int64(today.timeIntervalSince1970))
-                    compare.bind(2, Int64(prior.timeIntervalSince1970))
-                    while try compare.next() {
-                        historyChanges.append(HistoryComparison(path: compare.text(0), days: days, delta: compare.int(1)))
-                    }
-                }
-            }
+            try loadHistory(db, path: path)
         }
         let lookup = try Statement(db, "SELECT ms FROM checked WHERE path=?")
         var cursor = path
@@ -215,13 +254,65 @@ struct MapDetails {
         guard compared else { return }
         let count = try Statement(db, "SELECT count(*) FROM changes")
         if try count.next() { changeCount = Int(count.int(0)) }
+        let detailed = try Statement(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='growth_changes'").next()
         let rows = try Statement(db, """
-            SELECT path,before,after,removed,folder FROM changes
-            ORDER BY abs(after-before) DESC,path LIMIT 100
+            SELECT c.path,c.before,c.after,c.removed,c.folder,\(detailed ? "g.reason,g.regrew" : "0,0")
+            FROM changes c \(detailed ? "LEFT JOIN growth_changes g ON g.path=c.path" : "")
+            ORDER BY abs(c.after-c.before) DESC,length(c.path) DESC,c.path LIMIT 100
             """)
         while try rows.next() {
+            let reason: GrowthReason = !detailed && (rows.int(1) == 0 || legacyErrors > 0)
+                ? .uncertain : GrowthReason(rawValue: rows.int(5)) ?? .uncertain
             changes.append(SizeChange(path: rows.text(0), before: rows.int(1), after: rows.int(2),
-                                      removed: rows.int(3) != 0, folder: rows.int(4) != 0))
+                                      removed: rows.int(3) != 0, folder: rows.int(4) != 0,
+                                      reason: reason, regrew: rows.int(6) != 0))
+        }
+    }
+
+    private mutating func loadHistory(_ db: Database, path: String) throws {
+        let marked = try Statement(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='growth_day'").next()
+        let points = try Statement(db, """
+            SELECT m.day,m.bytes,\(marked ? "g.status,g.regrew" : "0,0") FROM map_history m
+            \(marked ? "LEFT JOIN growth_day g ON m.day=g.day AND m.path=g.path" : "")
+            WHERE m.path=? ORDER BY m.day DESC LIMIT 31
+            """)
+        try points.bind(1, path)
+        while try points.next() {
+            history.append(HistoryPoint(day: Date(timeIntervalSince1970: Double(points.int(0))), bytes: points.int(1),
+                                        status: GrowthReason(rawValue: points.int(2)) ?? .uncertain,
+                                        regrew: points.int(3) != 0))
+        }
+        history.reverse()
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: Date())
+        let joins = """
+            LEFT JOIN growth_day past ON past.day=old.day AND past.path=old.path
+            LEFT JOIN growth_day recent ON recent.day=current.day AND recent.path=current.path
+            """
+        // A legacy zero can be an unreadable path. Keep the raw measurement
+        // but do not count that transition as verified growth.
+        let legacy = "CASE WHEN old.bytes=0 THEN \(GrowthReason.uncertain.rawValue) ELSE 0 END"
+        let statuses = marked ? "COALESCE(past.status,\(legacy)),recent.status" : "\(legacy),0"
+        let compare = try Statement(db, """
+            SELECT old.path, current.bytes-old.bytes,\(statuses)
+            FROM map_history old JOIN map_history current ON current.path=old.path AND current.day=?
+            \(marked ? joins : "")
+            WHERE old.day=? AND current.bytes!=old.bytes
+            ORDER BY abs(current.bytes-old.bytes) DESC,length(old.path) DESC,old.path
+            """)
+        for days in [1, 7, 30] {
+            guard let prior = calendar.date(byAdding: .day, value: -days, to: today) else { continue }
+            compare.reset()
+            compare.bind(1, Int64(today.timeIntervalSince1970))
+            compare.bind(2, Int64(prior.timeIntervalSince1970))
+            while try compare.next() {
+                let folder = compare.text(0)
+                guard DiskIndex.contained(folder, in: path) else { continue }
+                let before = GrowthReason(rawValue: compare.int(2)) ?? .uncertain
+                let after = GrowthReason(rawValue: compare.int(3)) ?? .uncertain
+                historyChanges.append(HistoryComparison(path: folder, days: days, delta: compare.int(1),
+                    reason: .comparison(before: before, after: after)))
+            }
         }
     }
 }
@@ -229,6 +320,8 @@ struct MapDetails {
 struct HistoryPoint: Identifiable {
     let day: Date
     let bytes: Int64
+    var status: GrowthReason = .measured
+    var regrew = false
     var id: Int64 { Int64(day.timeIntervalSince1970) }
 }
 
@@ -236,5 +329,6 @@ struct HistoryComparison: Identifiable {
     let path: String
     let days: Int
     let delta: Int64
+    var reason: GrowthReason = .measured
     var id: String { "\(days):\(path)" }
 }

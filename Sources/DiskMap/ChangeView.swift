@@ -1,12 +1,27 @@
 import SwiftUI
 import FSQScan
 
+private extension GrowthReason {
+    var label: String {
+        switch self {
+        case .measured: return ""
+        case .added: return "새 경로"
+        case .removed: return "사라진 경로"
+        case .restored: return "접근 복구 포함"
+        case .incomplete: return "읽기 오류 포함"
+        case .uncertain: return "비교 불가"
+        }
+    }
+}
+
 struct ChangeView: View {
     let data: DiskSnapshot
     @ObservedObject var explorer: Explorer
     @Environment(\.dismiss) private var dismiss
     @State var pending: Bool
     @State private var showingHistory = false
+    @State private var filter = 0
+    @State private var days = 1
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -34,46 +49,99 @@ struct ChangeView: View {
                 Button("닫기") { dismiss() }.keyboardShortcut(.cancelAction)
             }.padding(16)
         }
-        .frame(width: 655, height: 480)
+        .frame(width: 720, height: 520)
     }
 
     private var comparison: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let items = data.details.changes.filter { item in
+            switch filter {
+            case 1: return item.reason.comparable && item.delta > 0
+            case 2: return item.regrew
+            case 3: return !item.reason.comparable
+            default: return true
+            }
+        }
+        return VStack(alignment: .leading, spacing: 8) {
             if let scope = data.details.scope {
-                Text(verbatim: scope).lineLimit(1).truncationMode(.middle).font(.headline).help(scope)
-                Text("갱신한 항목과 바로 아래 폴더의 할당 용량을 직전 색인과 비교합니다.")
-                    .font(.caption).foregroundStyle(.secondary).padding(.top, 4)
-                if data.errors > 0 {
-                    Text("읽지 못한 경로가 있어 용량이 작게 표시될 수 있습니다.").font(.caption).foregroundStyle(.orange)
+                HStack {
+                    Text(verbatim: scope).lineLimit(1).truncationMode(.middle).font(.headline).help(scope)
+                    Spacer()
+                    Button("갱신 범위 열기") { open(scope) }
                 }
             }
             if !data.details.compared {
-                placeholder("다음 갱신부터 변화량을 볼 수 있습니다.")
-            } else if data.details.changes.isEmpty {
-                placeholder("비교한 항목의 할당 용량이 그대로입니다.")
+                placeholder("첫 색인입니다. 다음 갱신부터 직전 색인과 비교합니다.")
             } else {
+                Picker("변화 유형", selection: $filter) {
+                    Text("전체").tag(0)
+                    Text("용량 증가").tag(1)
+                    Text("다시 증가").tag(2)
+                    Text("읽기 범위 변경").tag(3)
+                }.pickerStyle(.segmented).labelsHidden()
+                Text(filterNote).font(.caption).foregroundStyle(.secondary)
                 if data.details.changeCount > data.details.changes.count {
-                    Text("변화량이 큰 항목 100개를 표시합니다.").font(.caption)
+                    Text("변화량이 큰 100개 항목에서 표시합니다.").font(.caption)
                 }
-                List(data.details.changes) { item in
-                    HStack(spacing: 10) {
-                        Image(systemName: item.removed ? "minus.circle" : item.folder ? "folder.fill" : "doc")
-                            .foregroundStyle(item.removed ? Color.secondary : .teal)
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(verbatim: item.path == data.details.scope ? "갱신 범위 전체" : baseName(item.path))
-                                .fontWeight(.medium).lineLimit(1).truncationMode(.middle).help(item.path)
-                            Text("\(byteText(item.before)) → \(byteText(item.after))").font(.caption).foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Text((item.delta > 0 ? "+" : "−") + byteText(abs(item.delta)))
-                            .foregroundStyle(item.delta > 0 ? Color.orange : .teal).monospacedDigit()
-                        if item.folder && !item.removed {
-                            Button("열기") { dismiss(); explorer.show(item.path) }
-                        }
-                    }.padding(.vertical, 5)
-                }.listStyle(.plain).padding(.top, 12)
+                if items.isEmpty {
+                    placeholder(filter == 2 ? "최근 30일 안에 감소한 뒤 다시 증가한 기록이 없습니다." :
+                                "비교한 항목 중 해당하는 변화가 없습니다.")
+                } else {
+                    List(items) { item in
+                        HStack(spacing: 10) {
+                            Image(systemName: icon(item)).foregroundStyle(item.reason.comparable ? Color.teal : .secondary)
+                            VStack(alignment: .leading, spacing: 4) {
+                                pathLabel(item.path, under: data.details.scope ?? "", title: "갱신 범위 전체")
+                                HStack {
+                                    if item.reason.comparable {
+                                        Text("\(byteText(item.before)) → \(byteText(item.after))")
+                                    } else {
+                                        Text("색인에 보이는 용량 \(byteText(item.before)) → \(byteText(item.after))")
+                                    }
+                                    if item.regrew { Text("다시 증가").foregroundStyle(.orange) }
+                                    if !item.reason.label.isEmpty { Text(item.reason.label) }
+                                }.font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if item.reason.comparable { delta(item.delta) }
+                            if !item.removed {
+                                Button(item.folder ? "열기" : "위치 보기") {
+                                    open(item.folder ? item.path : parentDir(item.path))
+                                }
+                            }
+                        }.padding(.vertical, 5)
+                    }.listStyle(.plain)
+                }
             }
         }.padding(18)
+    }
+
+    private var filterNote: String {
+        switch filter {
+        case 2: return "최근 30일 안에 용량 감소를 확인한 경로가 이번 갱신에서 다시 커졌습니다."
+        case 3: return "읽을 수 있는 범위가 달라졌거나 불확실해 실제 증감에서 제외했습니다."
+        default: return "직전 색인과 큰 하위 폴더까지 비교합니다. 상위 폴더 용량에는 하위 폴더가 포함됩니다."
+        }
+    }
+
+    private func open(_ path: String) {
+        dismiss()
+        explorer.show(path)
+    }
+
+    private func icon(_ item: SizeChange) -> String {
+        if !item.reason.comparable { return "exclamationmark.triangle" }
+        if item.removed { return "minus.circle" }
+        return item.folder ? "folder.fill" : "doc"
+    }
+
+    private func pathLabel(_ path: String, under scope: String, title: String) -> some View {
+        let name = path == scope ? title : String(path.dropFirst(scope.count).drop(while: { $0 == "/" }))
+        return Text(verbatim: name).fontWeight(.medium).lineLimit(1).truncationMode(.middle).help(path)
+    }
+
+    private func delta(_ bytes: Int64) -> some View {
+        Text((bytes > 0 ? "+" : bytes < 0 ? "−" : "") + byteText(abs(bytes)))
+            .foregroundStyle(bytes > 0 ? Color.orange : .teal).monospacedDigit()
     }
 
     private var events: some View {
@@ -108,53 +176,51 @@ struct ChangeView: View {
     }
 
     private var history: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(verbatim: data.path).lineLimit(1).truncationMode(.middle).font(.headline)
-            if explorer.index?.root == data.path {
-                Text("오늘과 비교할 날짜에 모두 기록된 항목 중 용량이 달라진 폴더를 보여줍니다. 부분 갱신은 해당 범위만 반영합니다.")
-                    .font(.caption).foregroundStyle(.secondary)
-            } else if let root = explorer.index?.root {
-                HStack {
-                    Text("시작 폴더에서 상위 폴더별 증감을 비교할 수 있습니다.").font(.caption)
-                    Spacer()
-                    Button("시작 폴더로 이동") { dismiss(); explorer.show(root) }
+        let items = data.details.historyChanges.filter { $0.days == days }
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(verbatim: data.path).lineLimit(1).truncationMode(.middle).font(.headline).help(data.path)
+                Spacer()
+                if let root = explorer.index?.root, root != data.path {
+                    Button("시작 폴더로 이동") { open(root) }
                 }
             }
-            if data.errors > 0 {
-                Text("읽지 못한 경로가 있어 실제 용량과 다를 수 있습니다.").font(.caption).foregroundStyle(.orange)
-            }
-            if data.details.historyChanges.isEmpty && data.details.history.isEmpty {
-                placeholder("아직 기록이 없습니다. 갱신할 때 시작 폴더와 바로 아래 폴더 최대 100개의 용량을 기록합니다.")
+            Picker("오늘과 비교", selection: $days) {
+                Text("어제 대비").tag(1)
+                Text("7일 전 대비").tag(7)
+                Text("30일 전 대비").tag(30)
+                Text("날짜별 용량").tag(0)
+            }.pickerStyle(.segmented).labelsHidden()
+            Text("갱신한 날의 마지막 색인 기준입니다. 부분 갱신 시 상위 폴더 합계에는 이전 기록이 섞일 수 있습니다.")
+                .font(.caption).foregroundStyle(.secondary)
+            if days == 0 {
+                if data.details.history.isEmpty {
+                    placeholder("이 폴더의 기록이 없습니다. 추적할 폴더를 선택하고 갱신해 보세요.")
+                } else {
+                    List(data.details.history.reversed()) { point in
+                        HStack {
+                            Text(point.day.formatted(date: .abbreviated, time: .omitted))
+                            Spacer()
+                            if point.regrew { Text("감소 후 다시 증가").font(.caption).foregroundStyle(.orange) }
+                            Text(point.status.label).font(.caption).foregroundStyle(.secondary)
+                            Text(byteText(point.bytes)).monospacedDigit()
+                        }
+                    }.listStyle(.plain)
+                }
+            } else if items.isEmpty {
+                placeholder("오늘과 \(days)일 전에 모두 기록된 폴더 중 용량이 달라진 곳이 없습니다.")
             } else {
-                if data.details.historyChanges.isEmpty && data.path == explorer.index?.root {
-                    Text("어제·7일 전·30일 전 기록과 비교할 수 있는 변화가 없습니다.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                List {
-                    ForEach([1, 7, 30], id: \.self) { days in
-                        let items = data.details.historyChanges.filter { $0.days == days }.sorted { abs($0.delta) > abs($1.delta) }
-                        if !items.isEmpty {
-                            Section("\(days == 1 ? "어제" : "\(days)일 전") 대비 · \(items.count)개") {
-                                ForEach(items) { item in
-                                    HStack {
-                                        Text(verbatim: item.path == data.path ? "전체 용량" : baseName(item.path))
-                                            .fontWeight(item.path == data.path ? .semibold : .regular)
-                                            .lineLimit(1).help(item.path)
-                                        Spacer()
-                                        Text((item.delta > 0 ? "+" : "−") + byteText(abs(item.delta)))
-                                            .foregroundStyle(item.delta > 0 ? Color.orange : .teal).monospacedDigit()
-                                    }
-                                }
-                            }
+                Text("상위 폴더와 하위 폴더의 증감은 서로 겹칠 수 있습니다.").font(.caption).foregroundStyle(.secondary)
+                List(items) { item in
+                    HStack {
+                        pathLabel(item.path, under: data.path, title: "현재 폴더 전체")
+                        Spacer()
+                        Text(item.reason.label).font(.caption).foregroundStyle(.secondary)
+                        if item.reason.comparable { delta(item.delta) }
+                        if item.path != data.path && item.reason != .removed && item.reason != .incomplete {
+                            Button("열기") { open(item.path) }
                         }
-                    }
-                    if !data.details.history.isEmpty {
-                        Section("날짜별 마지막 색인 용량") {
-                            ForEach(data.details.history.reversed()) { point in
-                                HStack { Text(point.day.formatted(date: .abbreviated, time: .omitted)); Spacer(); Text(byteText(point.bytes)).monospacedDigit() }
-                            }
-                        }
-                    }
+                    }.padding(.vertical, 4)
                 }.listStyle(.plain)
             }
         }.padding(18)
