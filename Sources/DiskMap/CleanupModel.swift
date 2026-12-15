@@ -330,9 +330,9 @@ final class CleanupModel: ObservableObject {
 
     private func start() {
         guard job == nil, let store, !pending.isEmpty else { return }
-        recheckTotal = pending.allSatisfy { previous[$0.id] != nil || retried.contains($0.id) } ? pending.count : 0
+        recheckTotal = pending.allSatisfy { self.previous[$0.id] != nil || retried.contains($0.id) } ? pending.count : 0
         rechecked = 0
-        let previous = retiring
+        let retiringJob = retiring
         retiring = nil
         let token = passID, inspect = self.inspect
         let capture = self.capture ?? { try CleanupProbe.capture(watchedRoot:store.root) }
@@ -343,7 +343,7 @@ final class CleanupModel: ObservableObject {
         job = Task.detached(priority:.utility) { [weak self] in
             // A cancelled git subprocess or probe can take a moment to exit.
             // Joining it keeps the two-worker bound across rapid restarts.
-            await previous?.value
+            await retiringJob?.value
             do {
                 try Task.checkCancellation()
                 var probe = try capture()
