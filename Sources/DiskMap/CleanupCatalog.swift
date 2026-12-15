@@ -102,6 +102,30 @@ struct CleanupCatalog {
         return Self(items:remaining, projects:adjusted, truncated:truncated, updated:updated, source:source)
     }
 
+    // Cleanup proposals consist of distinct, outermost catalog rows. Debit
+    // each project ancestor once per successful move, then sort only once.
+    func removingBatch(_ removed: [CleanupItem], updated: Date = Date()) -> Self {
+        let paths = Set(removed.map(\.id))
+        guard !paths.isEmpty else { return self }
+        let roots = Set(projects.map(\.path))
+        var debits = [String:Int64]()
+        let remaining = items.filter { item in
+            guard paths.contains(item.id) else { return true }
+            var path = parentDir(item.id)
+            while path != "/" {
+                if roots.contains(path) { debits[path,default:0] += item.bytes }
+                path = parentDir(path)
+            }
+            return false
+        }
+        let adjusted = projects.map { project -> CleanupProject in
+            guard let debit = debits[project.path] else { return project }
+            return CleanupProject(path:project.path,linked:project.linked,bytes:max(0,project.bytes - debit),
+                                  activity:max(project.activity ?? .distantPast,updated),repository:project.repository)
+        }.sorted { $0.bytes == $1.bytes ? $0.id < $1.id : $0.bytes > $1.bytes }
+        return Self(items:remaining,projects:adjusted,truncated:truncated,updated:updated,source:source)
+    }
+
     // Only patch a recognized build folder after an exact scoped refresh.
     // A different identity for this folder is valid, but its old review is not.
     // Return nil if the caller needs to rebuild the classification instead.

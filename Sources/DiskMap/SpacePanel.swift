@@ -25,18 +25,18 @@ struct SpacePanel: View {
                 GroupBox {
                     VStack(alignment:.leading, spacing:8) {
                         HStack {
-                            Text("휴지통 이동 완료").fontWeight(.semibold)
+                            Text(receipt.permanent ? "선택 항목 영구 삭제 완료" : "휴지통 이동 완료").fontWeight(.semibold)
                             Spacer()
                             Text(receipt.time.formatted(date:.abbreviated,time:.shortened)).foregroundStyle(.secondary)
                         }
-                        Text("이동한 항목의 색인 용량  \(byteText(receipt.bytes))")
+                        Text("정리한 항목의 색인 용량  \(byteText(receipt.bytes))")
                         if let a = receipt.before, let b = receipt.after {
                             Text("해당 볼륨 여유 공간  \(byteText(a.free)) → \(byteText(b.free))  (\(SpaceReceipt.deltaText(receipt.delta)))")
                             if let current {
                                 Text("지금 다시 측정한 차이  \(SpaceReceipt.deltaText(current.free - a.free))").fontWeight(.medium)
                             }
                         }
-                        Text("휴지통을 비우기 전에는 공간이 그대로일 수 있습니다. 측정값에는 다른 앱의 쓰기와 APFS 공유 블록의 영향도 포함됩니다.")
+                        Text((receipt.permanent ? "" : "휴지통을 비우기 전에는 공간이 그대로일 수 있습니다. ") + "측정값에는 다른 앱의 쓰기와 APFS 공유 블록의 영향도 포함됩니다.")
                             .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
                     }.padding(6)
                 }

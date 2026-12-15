@@ -45,14 +45,16 @@ struct TrashRequest: Identifiable {
         return live
     }
 
-    func perform(move: (URL) throws -> Void = { url in
+    func perform(batch: Bool = false, move: (URL) throws -> Void = { url in
         try FileManager.default.trashItem(at: url, resultingItemURL: nil)
     }) throws {
-        try permit?.validate(store)
+        if batch && permit == nil { throw IndexError("일괄 정리에는 현재 검사 결과가 필요합니다.") }
+        try permit?.validate(store,batch:batch)
         let current = try Self.validate(entry, store: store).st_ctimespec
         guard current.tv_sec == changed.tv_sec, current.tv_nsec == changed.tv_nsec else {
             throw IndexError("확인하는 동안 항목이 바뀌었습니다. 갱신 후 다시 확인하세요.")
         }
+        try Task.checkCancellation()
         try move(URL(fileURLWithPath: entry.path))
     }
 }

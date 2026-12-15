@@ -6,7 +6,7 @@ import FSQScan
 // launch Git/lsof or issue a trash request.
 @MainActor
 final class CleanupSessionTests: XCTestCase {
-    private func fixture(count: Int = 3) throws -> DiskIndex {
+    private func fixture(count: Int = 3, compact: Bool = false) throws -> DiskIndex {
         let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let root = base.appendingPathComponent("root")
         try FileManager.default.createDirectory(at:root,withIntermediateDirectories:true)
@@ -16,7 +16,8 @@ final class CleanupSessionTests: XCTestCase {
             let build = repo.appendingPathComponent(".build")
             try FileManager.default.createDirectory(at:build,withIntermediateDirectories:true)
             try FileManager.default.createDirectory(at:repo.appendingPathComponent(".git"),withIntermediateDirectories:true)
-            try Data(repeating:3,count:4096 * (number + 1)).write(to:build.appendingPathComponent("a.o"))
+            try Data(repeating:3,count:compact ? 1 : 4096 * (number + 1)).write(to:build.appendingPathComponent("a.o"))
+            if compact { try Data([1]).write(to:repo.appendingPathComponent("Package.swift")) }
         }
         let index = try DiskIndex(root:root,directory:base.appendingPathComponent("cache"))
         try index.refresh(index.root)
@@ -37,6 +38,153 @@ final class CleanupSessionTests: XCTestCase {
         try await waitUntil { !model.loading && model.progress == nil }
         XCTAssertNil(model.issue)
         XCTAssertNotNil(model.catalog)
+    }
+
+    func testCandidateFilterKeeps1200ResultsAcrossExpirationAndRechecksOnlyOne() async throws {
+        let index = try fixture(count:1_200,compact:true), inspector = SessionInspector()
+        let model = CleanupModel(persist:false,capture:inspector.capture,inspect:inspector.inspect)
+        defer { model.detach(); inspector.resume() }
+        model.open(index,scope:index.root)
+        try await settled(model)
+        let items = try XCTUnwrap(model.catalog?.items)
+        let target = try XCTUnwrap(items.first)
+        let original = try XCTUnwrap(model.reviews[target.id])
+        XCTAssertEqual(items.count,1_200)
+        XCTAssertEqual(items.filter(model.isCandidate).count,1_200)
+        XCTAssertNotNil(model.nextExpiry)
+        model.expire(now:Date(timeIntervalSinceNow:601))
+        XCTAssertNil(model.nextExpiry)
+        XCTAssertEqual(model.completedCount,1_200)
+        XCTAssertTrue(model.reviews.values.allSatisfy { $0.permit == nil })
+        XCTAssertEqual(model.displayedReview(target)?.inspectedAt,original.inspectedAt)
+        for _ in 0..<10 {
+            XCTAssertEqual(items.filter(model.isCandidate).count,1_200)
+            model.focus(items)
+            model.expire(now:Date(timeIntervalSinceNow:620))
+        }
+        XCTAssertEqual(inspector.inspected.count,1_200)
+        XCTAssertEqual(inspector.captures,1)
+        inspector.pauseNext()
+        model.check([target])
+        try await waitUntil { inspector.waiting }
+        XCTAssertNil(model.reviews[target.id])
+        XCTAssertEqual(items.filter(model.isCandidate).count,1_200)
+        XCTAssertNil(model.displayedReview(target)?.permit)
+        inspector.resume()
+        try await settled(model)
+        XCTAssertTrue(model.previous.isEmpty)
+        XCTAssertEqual(model.reviews.values.compactMap(\.permit).count,1)
+        XCTAssertNotNil(model.nextExpiry)
+        XCTAssertEqual(inspector.inspected.count,1_201)
+        XCTAssertEqual(inspector.captures,2)
+        XCTAssertEqual(model.catalogReads,1)
+        XCTAssertLessThanOrEqual(inspector.peakWorkers,2)
+    }
+
+    func testPreviousCandidateLeavesFilterOnlyAfterNewNonCandidateVerdict() async throws {
+        let index = try fixture(), inspector = SessionInspector()
+        let model = CleanupModel(persist:false,capture:inspector.capture,inspect:{ item,index,probe,devices in
+            let result = try inspector.inspect(item,index,probe,devices)
+            if inspector.captures > 1 { return CleanupReview(assessment:.init(risk:.protected,reason:"fixture")) }
+            return result
+        })
+        defer { model.detach(); inspector.resume() }
+        model.open(index,scope:index.root)
+        try await settled(model)
+        let items = try XCTUnwrap(model.catalog?.items)
+        let target = try XCTUnwrap(items.first)
+        inspector.pauseNext()
+        model.changed([target.id + "/new"],index:index)
+        try await waitUntil { inspector.waiting }
+        XCTAssertEqual(items.filter(model.isCandidate).count,3)
+        XCTAssertNil(model.displayedReview(target)?.permit)
+        inspector.resume()
+        try await settled(model)
+        XCTAssertEqual(model.displayedReview(target)?.assessment.risk,.protected)
+        XCTAssertEqual(items.filter(model.isCandidate).count,2)
+        XCTAssertEqual(model.completedCount,3)
+        XCTAssertTrue(model.previous.isEmpty)
+    }
+
+    func testGuidedStartupRechecksFreshResultsOnceAfterLateMonitorEvent() async throws {
+        let index = try fixture(), inspector = SessionInspector()
+        let model = CleanupModel(persist:false,capture:inspector.capture,inspect:inspector.inspect)
+        defer { model.detach() }
+        model.open(index,scope:index.root,guided:true)
+        try await settled(model)
+        model.changed([index.root],index:index)
+        model.changed([],index:index,lost:true)
+        XCTAssertEqual(model.previous.count,3)
+        XCTAssertTrue(model.reviews.isEmpty)
+        XCTAssertTrue(model.previous.values.allSatisfy { $0.permit == nil })
+        try await waitUntil { model.completedCount == 3 }
+        XCTAssertEqual(inspector.captures,2)
+        XCTAssertEqual(model.catalogReads,1)
+        model.changed([index.root],index:index)
+        try await Task.sleep(nanoseconds:900_000_000)
+        XCTAssertEqual(inspector.captures,2)
+        XCTAssertTrue(model.reviews.isEmpty)
+        XCTAssertEqual(model.previous.count,3)
+    }
+
+    func testGuidedStartupNeverRestartsLargeCatalogAfterGap() async throws {
+        let index = try fixture(count:100,compact:true), inspector = SessionInspector()
+        let model = CleanupModel(persist:false,capture:inspector.capture,inspect:inspector.inspect)
+        defer { model.detach() }
+        model.open(index,scope:index.root,guided:true)
+        try await settled(model)
+        model.changed([],index:index,lost:true)
+        try await Task.sleep(nanoseconds:900_000_000)
+        XCTAssertEqual(inspector.captures,1)
+        XCTAssertTrue(model.reviews.isEmpty)
+        XCTAssertEqual(model.previous.count,100)
+    }
+
+    func testCoveringEventCancelsScheduledRetryWithoutStartingAnotherFullPass() async throws {
+        let index = try fixture(), inspector = SessionInspector()
+        let model = CleanupModel(persist:false,capture:inspector.capture,inspect:inspector.inspect)
+        defer { model.detach() }
+        model.open(index,scope:index.root + "/work")
+        try await settled(model)
+        let items = try XCTUnwrap(model.catalog?.items)
+        XCTAssertEqual(items.count,3)
+        model.changed([items[0].id],index:index)
+        model.changed([index.root],index:index)
+        model.changed([index.root + "/work"],index:index)
+        try await Task.sleep(nanoseconds:900_000_000)
+        XCTAssertTrue(model.reviews.isEmpty)
+        XCTAssertEqual(items.filter(model.isCandidate).count,3)
+        XCTAssertTrue(items.allSatisfy { model.displayedReview($0)?.permit == nil })
+        XCTAssertEqual(inspector.captures,1)
+        model.resume()
+        try await settled(model)
+        XCTAssertEqual(model.completedCount,3)
+        XCTAssertTrue(model.previous.isEmpty)
+    }
+
+    func testExpirationDoesNotRemovePersistedSignaturesDuringLaterSaves() async throws {
+        let index = try fixture(compact:true), inspector = SessionInspector()
+        let model = CleanupModel(capture:inspector.capture,inspect:{ item,_,_,_ in
+            CleanupReview(assessment:.init(risk:.candidate,reason:"fixture"),
+                          permit:CleanupPermit(item:item,signature:Data(repeating:1,count:32)),
+                          modified:Date(timeIntervalSinceNow:-172_800))
+        })
+        defer { model.detach() }
+        model.open(index,scope:index.root)
+        try await settled(model)
+        let items = try XCTUnwrap(model.catalog?.items)
+        XCTAssertEqual(items.count,3)
+        let date = model.reviews[items[1].id]?.inspectedAt
+        model.expire(now:Date(timeIntervalSinceNow:601))
+        model.cancel()
+        model.changed([items[0].id],index:index)
+        model.flushForExit()
+        let restored = await CleanupHistory(index:index) { _,_ in [] }
+            .restore(items:items,probe:try inspector.capture())
+        XCTAssertEqual(Set(restored.keys),Set(items.dropFirst().map(\.id)))
+        XCTAssertEqual(restored[items[1].id]?.inspectedAt,date)
+        XCTAssertEqual(items.filter(model.isCandidate).count,3)
+        XCTAssertNil(model.displayedReview(items[0])?.permit)
     }
 
     func testOpeningInspectsAllBeyondFirstTenAndReopeningRestoresCompletedPass() async throws {
@@ -107,6 +255,13 @@ final class CleanupSessionTests: XCTestCase {
         inspector.resume()
         try await settled(model)
         XCTAssertTrue(model.reviews.isEmpty)
+        let items = try XCTUnwrap(model.catalog?.items)
+        XCTAssertEqual(items.filter(model.isCandidate).count,3)
+        XCTAssertTrue(items.allSatisfy { model.displayedReview($0)?.permit == nil })
+        model.changed([],index:index,lost:true)
+        model.focus(items)
+        try await Task.sleep(nanoseconds:850_000_000)
+        XCTAssertEqual(inspector.captures,2)
         model.close()
         model.open(index,scope:index.root)
         try await settled(model)
@@ -255,6 +410,11 @@ final class CleanupSessionTests: XCTestCase {
         try await Task.sleep(nanoseconds:900_000_000)
         XCTAssertEqual(model.remainingCount,1)
         XCTAssertEqual(inspector.inspected.count,2)
+        model.focus([target])
+        try await Task.sleep(nanoseconds:350_000_000)
+        XCTAssertEqual(inspector.inspected.count,2)
+        XCTAssertTrue(model.isCandidate(target))
+        XCTAssertNil(model.displayedReview(target)?.permit)
         model.resume()
         try await settled(model)
         XCTAssertEqual(model.completedCount,1)
@@ -355,6 +515,7 @@ final class CleanupSessionTests: XCTestCase {
         XCTAssertEqual(model.movedCount,1)
         XCTAssertEqual(model.movedBytes,target.bytes)
         XCTAssertEqual(Set(model.reviews.keys),remaining)
+        XCTAssertNil(model.displayedReview(target))
         try index.refresh(target.id)
         model.indexChanged(target.id,index:index)
         try await settled(model)

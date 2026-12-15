@@ -6,7 +6,8 @@ import XCTest
 @MainActor
 final class CleanupBenchmarkTests: XCTestCase {
     func testReopenExistingMap() async throws {
-        guard ProcessInfo.processInfo.environment["FSQ_CLEANUP_BENCHMARK"] == "1" else {
+        let mode = ProcessInfo.processInfo.environment["FSQ_CLEANUP_BENCHMARK"]
+        guard mode == "1" || mode == "full" else {
             throw XCTSkip("Set FSQ_CLEANUP_BENCHMARK=1 to time a local saved startup map")
         }
         let cache = FileManager.default.urls(for:.cachesDirectory, in:.userDomainMask)[0]
@@ -24,14 +25,31 @@ final class CleanupBenchmarkTests: XCTestCase {
         let catalog = try XCTUnwrap(model.catalog)
         // Limit the live benchmark to the first visible results. The queue can
         // publish several items at once, so report the actual sample size.
-        let minimum = min(10,catalog.items.count)
-        while model.completedCount < minimum && model.progress != nil && now() - start < 120 {
-            try await Task.sleep(nanoseconds:2_000_000)
+        let full = mode == "full"
+        let minimum = full ? catalog.items.count : min(10,catalog.items.count)
+        while model.completedCount < minimum && model.progress != nil && now() - start < (full ? 600 : 120) {
+            try await Task.sleep(nanoseconds:full ? 50_000_000 : 2_000_000)
         }
+        if full { XCTAssertNil(model.progress) }
         model.cancel()
         XCTAssertNil(model.issue)
         let checked = now(), count = model.reviews.count
         XCTAssertGreaterThanOrEqual(count,minimum)
+        if full {
+            let eligible = catalog.items.filter(model.isCandidate).count
+            var timed = [Double]()
+            for _ in 0..<21 {
+                let began = now()
+                let matches = catalog.items.filter(model.isCandidate)
+                timed.append((now()-began)*1000)
+                XCTAssertEqual(matches.count,eligible)
+            }
+            model.expire(now:Date(timeIntervalSinceNow:601))
+            XCTAssertEqual(catalog.items.filter(model.isCandidate).count,eligible)
+            XCTAssertFalse(model.reviews.values.contains { $0.permit != nil })
+            XCTAssertNil(model.progress)
+            print("CLEANUP_BENCH full=\(count) candidate_count=\(eligible) filter_ms=\(timed.sorted()[10])")
+        }
         model.close()
         var openTimes = [Double]()
         for _ in 0..<5 {

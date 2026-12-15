@@ -20,3 +20,19 @@
 ```sh
 FSQ_GUI_ONLY=1 FSQ_CLEANUP_BENCHMARK=1 swift test -c release --filter CleanupBenchmarkTests
 ```
+
+## 전체 검사와 필터 비용
+
+0.10.0의 `full` 옵션은 기존 시동 디스크 색인에서 분류한 모든 항목을 검사합니다. 저장된 판정을 가져오거나 검사 결과를 디스크에 기록하지 않습니다. 로컬 파일의 사용 여부와 Git 상태, 후보 폴더의 하위 항목을 확인합니다. 큰 디스크에서는 수 분이 걸릴 수 있습니다.
+
+```sh
+FSQ_GUI_ONLY=1 FSQ_CLEANUP_BENCHMARK=full swift test -c release --filter CleanupBenchmarkTests
+```
+
+`classify_ms`는 색인에서 목록을 만드는 시간이고 `check_ms`는 목록을 만든 뒤 실제 검사를 마치는 데 걸린 시간입니다. `filter_ms`는 완료한 목록에 ‘정리 후보만’ 조건을 21회 적용한 시간의 중앙값입니다. 화면을 그리는 시간은 제외합니다. 10분 후의 시각을 주입해 후보 수가 유지되고 이동 권한이 만료되는지도 검증합니다.
+
+임시 색인과 모의 판정으로 1,200개 후보의 만료, 필터 반복, 단건 재검사만 확인할 수도 있습니다. 이 테스트는 사용자의 색인과 Git 저장소에 접근하지 않습니다.
+
+```sh
+FSQ_GUI_ONLY=1 swift test --filter testCandidateFilterKeeps1200ResultsAcrossExpirationAndRechecksOnlyOne
+```

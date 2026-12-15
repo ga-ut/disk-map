@@ -84,6 +84,84 @@ struct DiskIndex {
         catch { throw IndexUnavailable() }
     }
 
+    /// Apply only successful, already completed cleanups. This updates the
+    /// cached tree in a single transaction and never moves a filesystem entry.
+    func applyCleanupMoves(_ items: [CleanupItem]) throws {
+        guard let first = items.first else { return }
+        let stale = IndexError("정리한 경로가 변경되어 기존 색인을 유지했습니다. 상위 폴더를 갱신하세요.")
+        guard FileManager.default.fileExists(atPath:url.path) else { throw IndexUnavailable() }
+        let db = try Database(url,write:true)
+        try db.exec("PRAGMA journal_mode=WAL; PRAGMA cache_size=-32768")
+        try db.transaction(write:true) {
+            try validateState(db)
+            var info = stat()
+            guard lstat(root,&info) == 0, info.st_mode & S_IFMT == S_IFDIR,
+                  info.st_dev == rootDevice, info.st_ino == rootInode else { throw stale }
+            let lookup = try Statement(db, "SELECT id,kind,dev,ino,bytes,files FROM node WHERE parent=? AND name=?")
+            var parents: [String:Int64] = [root:1]
+            var targets = [(id:Int64,parent:Int64)]()
+            var removed = [String:Int64]()
+            var scope = first.id
+            for item in items {
+                let path = item.id
+                guard path != root, Self.contained(path,in:root), !Self.contained(path,in:directory.path),
+                      !Self.contained(directory.path,in:path), !path.utf8.contains(0),
+                      !path.contains("//"), !path.hasSuffix("/"), item.entry.kind == kindDir,
+                      item.entry.inode != 0, removed[path] == nil else { throw stale }
+                var cursor = root, parent: Int64 = 1
+                for component in path.dropFirst(root.count).split(separator:"/") {
+                    guard component != ".", component != ".." else { throw stale }
+                    let name = String(component)
+                    cursor = joinPath(cursor,name)
+                    if let known = parents[cursor] { parent = known; continue }
+                    lookup.reset(); lookup.bind(1,parent); try lookup.bind(2,name)
+                    guard try lookup.next(), lookup.int(1) == Int64(kindDir) else { throw stale }
+                    if cursor == path {
+                        guard lookup.int(2) == item.entry.device, lookup.int(3) == item.entry.inode,
+                              lookup.int(4) == item.bytes, lookup.int(5) == item.files,
+                              lstat(path,&info) != 0, errno == ENOENT else { throw stale }
+                        targets.append((lookup.int(0),parent))
+                        removed[path] = item.bytes
+                    } else {
+                        // Never infer a removal through a renamed or symlinked parent.
+                        guard lstat(cursor,&info) == 0, info.st_mode & S_IFMT == S_IFDIR,
+                              lookup.int(2) == Int64(info.st_dev), lookup.int(3) == Int64(bitPattern:info.st_ino)
+                        else { throw stale }
+                        parent = lookup.int(0)
+                        parents[cursor] = parent
+                    }
+                }
+                guard removed[path] != nil else { throw stale }
+                while !Self.contained(path,in:scope) { scope = parentDir(scope) }
+            }
+            lookup.reset()
+            let history = try MapHistory(db,store:self,scope:scope,old:nil,removals:removed)
+            let writer = try IndexWriter(db)
+            for target in targets { try writer.remove(target.id,parent:target.parent) }
+            try writer.settleLinks(root:root,recheck:true,cancelled:{ false },progress:{ _ in })
+
+            try ReadRetention.install(db)
+            try db.exec("CREATE TABLE IF NOT EXISTS project_activity(path TEXT PRIMARY KEY,modified INTEGER NOT NULL)")
+            for table in ["retained_paths","denied_paths","project_activity"] {
+                let clear = try Statement(db,"DELETE FROM \(table) WHERE path=? OR (path>=? AND path<?)")
+                for path in removed.keys {
+                    try clear.bind(1,path); try clear.bind(2,path + "/"); try clear.bind(3,path + "0"); try clear.run()
+                }
+            }
+            let stamp = try Statement(db, "UPDATE project_activity SET modified=max(modified,?) WHERE path=?")
+            stamp.bind(1,Int64(Date().timeIntervalSince1970))
+            for parent in parents.keys { try stamp.bind(2,parent); try stamp.run() }
+            let now = Date()
+            try history.finish(self,issues:[],now:now)
+            if !writer.links.isEmpty { try history.reconcileLinkOwners(self,now:now) }
+            // Tree deletion may take time for large dependencies. Do not commit
+            // a stale absence if a build recreated the output in the meantime.
+            for path in removed.keys {
+                guard lstat(path,&info) != 0, errno == ENOENT else { throw stale }
+            }
+        }
+    }
+
     func refresh(_ path: String, onlyIfMissing: Bool = false, automatic: Bool = false,
                  progress: @escaping (String) -> Void = { _ in },
                  scanProgress: ((IndexProgress) -> Void)? = nil,

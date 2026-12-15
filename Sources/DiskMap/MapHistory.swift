@@ -18,6 +18,9 @@ struct SizeChange: Identifiable {
 struct MapHistory {
     let root: String
     let scope: String
+    // A batch compares only the moved branches. Their common parent is a
+    // display label and must never be stamped as a fully refreshed subtree.
+    private let branches: Set<String>
     private let db: Database
     private let previous: GrowthSample
     private let priorCoverage: GrowthCoverage
@@ -26,10 +29,11 @@ struct MapHistory {
     private let unknownErrors: Int64
     static let nestedLimit = 256
 
-    init(_ db: Database, store: DiskIndex, scope: String, old: Int64?) throws {
+    init(_ db: Database, store: DiskIndex, scope: String, old: Int64?, removals: [String:Int64] = [:]) throws {
         self.db = db
         root = store.root
         self.scope = scope
+        branches = removals.isEmpty ? [scope] : Set(removals.keys)
         try db.exec("""
         CREATE TABLE IF NOT EXISTS map_info(path TEXT PRIMARY KEY, scope TEXT, compared INTEGER, unknown_errors INTEGER);
         CREATE TABLE IF NOT EXISTS checked(path TEXT PRIMARY KEY, ms INTEGER);
@@ -49,23 +53,45 @@ struct MapHistory {
             """)
         hadBaseline = try status.next()
         let unknown = hadBaseline ? status.int(0) : 0
-        unknownErrors = scope != store.root ? unknown : 0
+        unknownErrors = branches.contains(store.root) ? 0 : unknown
         priorCoverage = try GrowthCoverage(db, root: store.root, scope: scope, unknown: unknown > 0)
-        previous = try GrowthSample(db, scope, hadBaseline ? old : nil)
-        priorAncestors = try GrowthSample.ancestors(db, store: store, scope: scope)
+        var baseline = try GrowthSample(db, scope, hadBaseline ? old : nil)
+        for (path,bytes) in removals { baseline.items[path] = GrowthItem(bytes:bytes,folder:true) }
+        previous = baseline
+        priorAncestors = try Self.ancestors(db,store:store,branches:branches)
+    }
+
+    private static func ancestors(_ db: Database, store: DiskIndex, branches: Set<String>) throws -> [String:Int64] {
+        var values = [String:Int64]()
+        for branch in branches where values[parentDir(branch)] == nil {
+            values.merge(try GrowthSample.ancestors(db,store:store,scope:branch)) { old,_ in old }
+        }
+        return values
+    }
+
+    private func covers(_ path: String) -> Bool {
+        if branches.count == 1 { return DiskIndex.contained(path,in:scope) }
+        var cursor = path
+        while cursor != root && cursor != "/" {
+            if branches.contains(cursor) { return true }
+            cursor = parentDir(cursor)
+        }
+        return false
     }
 
     func finish(_ store: DiskIndex, issues: [ScanIssue], retainedChecks: [String:Int64] = [:], now: Date = Date()) throws {
-        let full = scope == root
-        let id = try store.node(scope, in: db)
+        let full = branches.contains(root)
+        let id = branches.count == 1 ? try store.node(scope, in: db) : nil
         if full {
             try db.exec("DELETE FROM checked; DELETE FROM read_errors; DELETE FROM state; INSERT INTO state VALUES(0,0)")
         } else {
             // Binary prefix interval avoids LIKE wildcards in real filenames.
             for table in ["checked", "read_errors"] {
                 let clear = try Statement(db, "DELETE FROM \(table) WHERE path=? OR (path>=? AND path<?)")
-                try clear.bind(1, scope); try clear.bind(2, scope + "/"); try clear.bind(3, scope + "0")
-                try clear.run()
+                for branch in branches {
+                    try clear.bind(1, branch); try clear.bind(2, branch + "/"); try clear.bind(3, branch + "0")
+                    try clear.run()
+                }
             }
         }
         if id != nil {
@@ -135,6 +161,27 @@ struct MapHistory {
         }
     }
 
+    // Deleted hard links can assign bytes to an otherwise untouched sibling.
+    // Reconcile only today's bounded sample, preserving coverage and trends:
+    // ownership redistribution is not new filesystem growth.
+    func reconcileLinkOwners(_ store: DiskIndex, now: Date) throws {
+        let day = Int64(Calendar.current.startOfDay(for:now).timeIntervalSince1970)
+        let today = try Statement(db,"SELECT path,bytes FROM map_history WHERE day=?")
+        today.bind(1,day)
+        let size = try Statement(db,"SELECT bytes FROM node WHERE id=?")
+        var changes = [String:Int64]()
+        while try today.next() {
+            let path = today.text(0)
+            guard !covers(path), let id = try store.node(path,in:db) else { continue }
+            size.reset(); size.bind(1,id)
+            if try size.next(), size.int(0) != today.int(1) { changes[path] = size.int(0) }
+        }
+        let update = try Statement(db,"UPDATE map_history SET bytes=? WHERE day=? AND path=?")
+        for (path,bytes) in changes {
+            update.bind(1,bytes); update.bind(2,day); try update.bind(3,path); try update.run()
+        }
+    }
+
     private func saveDay(_ store: DiskIndex, current: [String: GrowthItem], coverage: GrowthCoverage,
                          changes: [String: SizeChange], now: Date) throws {
         let calendar = Calendar.current
@@ -148,7 +195,7 @@ struct MapHistory {
         }
         var samples = current.filter { $0.value.folder }.mapValues(\.bytes)
         for item in changes.values where item.removed && item.folder { samples[item.path] = 0 }
-        let ancestors = try GrowthSample.ancestors(db, store: store, scope: scope)
+        let ancestors = try Self.ancestors(db,store:store,branches:branches)
         samples.merge(ancestors) { _, settled in settled }
         let today = try Statement(db, """
             SELECT m.path,g.dropped,g.regrew,g.status FROM map_history m
@@ -161,7 +208,7 @@ struct MapHistory {
             let path = today.text(0)
             if today.int(1) != 0 { drops.insert(path) }
             if today.int(2) != 0 { regrowth.insert(path) }
-            if !DiskIndex.contained(path, in: scope) {
+            if !covers(path) {
                 reserved.insert(path)
             } else if today.int(3) == GrowthReason.removed.rawValue, samples[path] == nil,
                       try store.node(path, in: db) == nil {
@@ -172,13 +219,15 @@ struct MapHistory {
             }
         }
         for table in ["map_history", "growth_day"] {
-            let clear = try Statement(db, scope == root ? "DELETE FROM \(table) WHERE day=?" :
+            let clear = try Statement(db, branches.contains(root) ? "DELETE FROM \(table) WHERE day=?" :
                 "DELETE FROM \(table) WHERE day=? AND (path=? OR (path>=? AND path<?))")
             clear.bind(1, stamp)
-            if scope != root {
-                try clear.bind(2, scope); try clear.bind(3, scope + "/"); try clear.bind(4, scope + "0")
+            for branch in branches {
+                if branch != root {
+                    try clear.bind(2, branch); try clear.bind(3, branch + "/"); try clear.bind(4, branch + "0")
+                }
+                try clear.run()
             }
-            try clear.run()
         }
         let save = try Statement(db, "INSERT OR REPLACE INTO map_history(day,path,bytes) VALUES(?,?,?)")
         let mark = try Statement(db, "INSERT OR REPLACE INTO growth_day VALUES(?,?,?,?,?)")

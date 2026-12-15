@@ -18,6 +18,13 @@ struct CleanupHistory {
 
     static func checkpoint() -> UInt64 { FSEventsGetCurrentEventId() }
 
+    // A live, continuously monitored session can keep showing a stable
+    // classification under the same age and category limits as disk history.
+    static func canDisplay(_ review: CleanupReview, for item: CleanupItem, now: Date) -> Bool {
+        Entry.eligible(item,risk:review.assessment.risk,modified:review.modified,
+                       inspected:review.inspectedAt,now:now)
+    }
+
     // A nil result indicates an incomplete or unavailable history.
     typealias Replay = (DiskIndex, UInt64) async -> Set<String>?
     private let replay: Replay
@@ -40,6 +47,7 @@ struct CleanupHistory {
         let reason: String
         let modified: Date?
         let inspectedAt: Date
+        let batchEligible: Bool?
         let signature: Data?
 
         // Neither paths nor the live lsof snapshot are written to the sidecar.
@@ -81,6 +89,7 @@ struct CleanupHistory {
             reason = status.reason
             modified = review.modified
             inspectedAt = review.inspectedAt
+            batchEligible = review.batchEligible
         }
 
         func restore(_ item: CleanupItem, index: DiskIndex, probe: CleanupProbe,
@@ -91,7 +100,8 @@ struct CleanupHistory {
                   let live = try? TrashRequest.validate(item.entry,store:index),
                   Double(live.st_ctimespec.tv_sec) + Double(live.st_ctimespec.tv_nsec) / 1e9 <= inspectedAt.timeIntervalSince1970,
                   linkedGitUnchanged(item,root:index.root,changes:changes) else { return nil }
-            var review = CleanupReview(assessment:.init(risk:status,reason:reason),modified:modified,inspectedAt:inspectedAt)
+            var review = CleanupReview(assessment:.init(risk:status,reason:reason),modified:modified,
+                                       inspectedAt:inspectedAt,batchEligible:batchEligible)
             if status == .candidate {
                 guard let signature, signature.count == 32, let modified,
                       now.timeIntervalSince(modified) >= day, CleanupReview.marker(for:item) else { return nil }
@@ -214,22 +224,31 @@ struct CleanupHistory {
     private static func changes(_ index: DiskIndex, since: UInt64) async -> Set<String>? {
         let (stream, end) = AsyncStream<Set<String>>.makeStream(bufferingPolicy:.bufferingOldest(1))
         let queue = DispatchQueue(label:"com.ga-ut.fsq.diskmap.cleanup.history",qos:.utility)
-        var paths = Set<String>(), bytes = 0
-        guard let monitor = FolderMonitor(index,since:since,queue:queue,historyDone:{
-            end.yield(paths)
-            end.finish()
-        },receive:{ events, lost in
-            guard lost == nil else { end.finish(); return }
-            for (path,_) in events where paths.insert(path).inserted {
-                bytes += path.utf8.count
-                if paths.count > 65_536 || bytes > 8 * 1024 * 1024 { end.finish(); return }
-            }
-        }) else { return nil }
+        // Stream creation itself can wait for macOS privacy checks. Include
+        // that time in the same timeout as journal replay.
+        final class ReplayStream: @unchecked Sendable {
+            var monitor: FolderMonitor? // accessed only on the serial queue
+        }
+        let lifetime = ReplayStream()
+        queue.async {
+            var paths = Set<String>(), bytes = 0
+            lifetime.monitor = FolderMonitor(index,since:since,queue:queue,historyDone:{
+                end.yield(paths)
+                end.finish()
+            },receive:{ events, lost in
+                guard lost == nil else { end.finish(); return }
+                for (path,_) in events where paths.insert(path).inserted {
+                    bytes += path.utf8.count
+                    if paths.count > 65_536 || bytes > 8 * 1024 * 1024 { end.finish(); return }
+                }
+            })
+            if lifetime.monitor == nil { end.finish() }
+        }
         let timeout = Task {
             try await Task.sleep(nanoseconds:5_000_000_000)
             end.finish()
         }
-        defer { timeout.cancel(); withExtendedLifetime(monitor) {} }
+        defer { timeout.cancel(); queue.async { lifetime.monitor = nil } }
         var iterator = stream.makeAsyncIterator()
         return await iterator.next()
     }

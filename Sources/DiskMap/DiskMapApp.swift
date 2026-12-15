@@ -10,7 +10,7 @@ struct DiskMapApp: App {
         Window(Bundle.main.bundleIdentifier == "com.ga-ut.fsq.diskmap.dev" ? "Gaut Disk Map Dev" : "Gaut Disk Map", id: "map") {
             ExplorerView(explorer: explorer)
                 .environmentObject(monitor)
-                .onAppear(perform: explorer.launch)
+                .onAppear { explorer.launch() }
                 .onReceive(NotificationCenter.default.publisher(for:NSApplication.willTerminateNotification)) { _ in
                     explorer.cleanup.flushForExit()
                 }
@@ -35,7 +35,11 @@ struct DiskMapApp: App {
                     .disabled(explorer.snapshot == nil)
                 Button("스마트 정리…") { explorer.showingCleanup = true }
                     .keyboardShortcut("k", modifiers: [.command, .shift])
-                    .disabled(explorer.snapshot == nil || explorer.busy)
+                    .disabled(explorer.snapshot == nil || !explorer.canStartCleanup)
+                Button("홈 폴더 검사", action: explorer.startHomeCleanup)
+                    .disabled(!explorer.canStartCleanup)
+                Button("다른 폴더 검사…", action: explorer.chooseCleanup)
+                    .disabled(!explorer.canStartCleanup)
                 Button("디스크 상태 및 알림…") { explorer.showingReceipt = true }
                 Button("읽기 상태…") { explorer.showingReadIssues = true }
                     .disabled(explorer.snapshot == nil || explorer.busy)
@@ -74,7 +78,7 @@ struct ExplorerView: View {
 
     private var content: some View {
         VStack(spacing: 0) {
-            if monitor.low, let sample = monitor.reading {
+            if explorer.snapshot != nil, monitor.low, let sample = monitor.reading {
                 HStack {
                     Label("시동 디스크 여유 공간 \(byteText(sample.free))", systemImage: "exclamationmark.triangle.fill")
                     Spacer()
@@ -89,7 +93,8 @@ struct ExplorerView: View {
                 if let target = explorer.scanning {
                     HStack(spacing: 14) {
                         VStack(alignment: .leading, spacing: 5) {
-                            Text(target.path).lineLimit(1).truncationMode(.head)
+                            Text(verbatim: (explorer.preparingCleanup ? "스마트 정리 · " : "") + target.path)
+                                .lineLimit(1).truncationMode(.middle)
                                 .foregroundStyle(.secondary)
                             scanProgress
                         }
@@ -100,19 +105,19 @@ struct ExplorerView: View {
                 Spacer()
                 Text(folder.path == "/" ? "시동 디스크 스캔 중" : "“\(folder.lastPathComponent)” 스캔 중").font(.title3).padding(.top, 12)
                 scanProgress.frame(maxWidth: 440).padding(.vertical, 12)
+                if explorer.preparingCleanup {
+                    Text("지도가 준비되면 스마트 정리에서 후보를 자동으로 검사합니다.").foregroundStyle(.secondary)
+                }
                 if folder.path == "/" { Text("시스템 볼륨의 보조 마운트와 다른 디스크는 제외합니다.").font(.caption) }
                 Button("취소", action: explorer.cancel).padding(.top, 6)
                 Spacer()
+            } else if explorer.loadingFirstPage {
+                Spacer()
+                ProgressView(explorer.preparingCleanup ? "스마트 정리 준비 중…" : "지도 여는 중…")
+                Button("취소", action: explorer.cancel).padding(.top, 12)
+                Spacer()
             } else {
-                Spacer()
-                Image(systemName: "rectangle.3.group.fill").font(.system(size: 48))
-                    .foregroundStyle(Color.teal)
-                Text("폴더의 용량 지도").font(.system(size: 30, weight: .semibold)).padding(.top, 8)
-                Text("폴더를 선택하면 큰 파일과 하위 폴더가 면적으로 표시됩니다.")
-                    .foregroundStyle(.secondary).padding(.vertical, 4)
-                Button("폴더 선택…", action: explorer.choose)
-                    .buttonStyle(.borderedProminent).controlSize(.large).padding(.top, 12)
-                Spacer()
+                OnboardingView(explorer: explorer)
             }
         }
         .frame(minWidth: 740, minHeight: 470)
@@ -123,28 +128,36 @@ struct ExplorerView: View {
     private var tools: some View {
         content.toolbar {
             ToolbarItemGroup(placement: .navigation) {
-                Button(action: explorer.back) { Label("뒤로", systemImage: "chevron.left") }
-                    .disabled(!explorer.canGoBack).help("뒤로 (⌘[)")
-                Button(action: explorer.forward) { Label("앞으로", systemImage: "chevron.right") }
-                    .disabled(!explorer.canGoForward).help("앞으로 (⌘])")
+                if explorer.snapshot != nil {
+                    Button(action: explorer.back) { Label("뒤로", systemImage: "chevron.left") }
+                        .disabled(!explorer.canGoBack).help("뒤로 (⌘[)")
+                    Button(action: explorer.forward) { Label("앞으로", systemImage: "chevron.right") }
+                        .disabled(!explorer.canGoForward).help("앞으로 (⌘])")
+                }
             }
             ToolbarItemGroup {
-                Button { explorer.showingCleanup = true } label: {
-                    HStack(spacing: 5) { Image(systemName: "sparkles"); Text("스마트 정리") }
-                }.disabled(explorer.snapshot == nil || explorer.busy).help("스마트 정리 및 개발 프로젝트 분석 (⇧⌘K)")
-                Button { explorer.showingSearch = true } label: { Label("색인 검색", systemImage: "magnifyingglass") }
-                    .disabled(explorer.snapshot == nil).help("색인에서 파일·폴더 검색 (⌘F)")
-                Button { duplicates = true } label: { Label("중복 파일", systemImage: "doc.on.doc") }
-                    .disabled(explorer.snapshot == nil || explorer.busy).help("현재 폴더에서 중복 파일 찾기")
+                if explorer.snapshot != nil {
+                    Button { explorer.showingCleanup = true } label: {
+                        HStack(spacing: 5) { Image(systemName: "sparkles"); Text("스마트 정리") }
+                    }.disabled(!explorer.canStartCleanup).help("현재 폴더에서 정리 후보 찾기 (⇧⌘K)")
+                    Button { explorer.showingSearch = true } label: { Label("색인 검색", systemImage: "magnifyingglass") }
+                        .disabled(explorer.preparingCleanup).help("색인에서 파일·폴더 검색 (⌘F)")
+                    Button { duplicates = true } label: { Label("중복 파일", systemImage: "doc.on.doc") }
+                        .disabled(explorer.busy).help("현재 폴더에서 중복 파일 찾기")
+                }
                 Button { library = true } label: { Label("저장된 색인", systemImage: "externaldrive") }
-                    .disabled(explorer.movingToTrash).help("저장된 색인 관리")
-                Button { changes = .comparison } label: {
-                    Label("용량 변화", systemImage: explorer.changes.isEmpty ? "chart.bar" : "chart.bar.fill")
-                }.disabled(explorer.snapshot == nil).help("이전 색인과 비교하고 변경된 항목 확인")
+                    .disabled(explorer.movingToTrash || explorer.preparingCleanup).help("저장된 색인 관리")
+                if explorer.snapshot != nil {
+                    Button { changes = .comparison } label: {
+                        Label("용량 변화", systemImage: explorer.changes.isEmpty ? "chart.bar" : "chart.bar.fill")
+                    }.disabled(explorer.preparingCleanup).help("이전 색인과 비교하고 변경된 항목 확인")
+                }
                 Button(action: explorer.choose) { Label("폴더 열기", systemImage: "folder.badge.plus") }
                     .disabled(explorer.movingToTrash).help("폴더 열기 (⌘O)")
-                Button(action: explorer.rescan) { Label("색인 갱신", systemImage: "arrow.clockwise") }
-                    .disabled(explorer.snapshot == nil || explorer.busy).help("선택 항목 또는 현재 폴더 갱신 (⌘R)")
+                if explorer.snapshot != nil {
+                    Button(action: explorer.rescan) { Label("색인 갱신", systemImage: "arrow.clockwise") }
+                        .disabled(explorer.busy).help("선택 항목 또는 현재 폴더 갱신 (⌘R)")
+                }
             }
         }
     }

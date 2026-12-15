@@ -27,8 +27,12 @@ final class Explorer: ObservableObject {
     private let watchChanges: Bool
     private var reading: ScanJob?
     private var monitor: FolderMonitor?
+    private let eventQueue = DispatchQueue(label:"com.ga-ut.fsq.diskmap.events",qos:.utility)
+    private var monitorID = UUID()
     private var acknowledged: [String: UInt64] = [:]
-    @Published private(set) var changes = FolderChanges()
+    // The map displays path membership and uncertainty, never event IDs.
+    // Repeated writes and overflow watermarks must still advance internally.
+    private(set) var changes = FolderChanges()
     @Published private(set) var monitoring = false
     @Published var showingReadIssues = false { didSet { scheduleAutomaticRefresh() } }
     @Published var presentingTools = false { didSet { scheduleAutomaticRefresh() } }
@@ -59,7 +63,14 @@ final class Explorer: ObservableObject {
     @Published var lastMove: SpaceReceipt?
     @Published var showingReceipt = false { didSet { scheduleAutomaticRefresh() } }
     let cleanup = CleanupModel()
-    @Published var showingCleanup = false { didSet { scheduleAutomaticRefresh() } }
+    @Published var showingCleanup = false {
+        didSet {
+            if !showingCleanup { guidedCleanup = false }
+            scheduleAutomaticRefresh()
+        }
+    }
+    private(set) var guidedCleanup = false
+    @Published private(set) var preparingCleanup = false
 
     private struct Visit {
         let path: String
@@ -70,7 +81,12 @@ final class Explorer: ObservableObject {
     @Published private var forwardStack: [Visit] = []
     var canGoBack: Bool { !backStack.isEmpty }
     var canGoForward: Bool { !forwardStack.isEmpty }
-    var busy: Bool { scanning != nil || movingToTrash }
+    var busy: Bool { scanning != nil || movingToTrash || preparingCleanup }
+    var loadingFirstPage: Bool { snapshot == nil && reading != nil }
+    var canStartCleanup: Bool {
+        !busy && !showingCleanup && !showingSearch && !showingReceipt && !showingReadIssues &&
+        !presentingTools && trashRequest == nil && previewURL == nil && failure == nil && rebuild == nil
+    }
     var canPreview: Bool { !showingSearch && selectedEntry.map { $0.kind != kindLink } == true }
     var selectedEntry: MapEntry? {
         guard let snapshot, let selected, snapshot.entries.indices.contains(selected) else { return nil }
@@ -95,11 +111,10 @@ final class Explorer: ObservableObject {
         return snapshot.path
     }
 
-    func launch() {
+    func launch(arguments: [String] = Array(CommandLine.arguments.dropFirst())) {
         guard !opened else { return }
         opened = true
-        let args = CommandLine.arguments.dropFirst()
-        if args.count == 1, let path = args.first, path.hasPrefix("/") {
+        if arguments.count == 1, let path = arguments.first, path.hasPrefix("/") {
             start(URL(fileURLWithPath: path))
         } else if let path = defaults.string(forKey: "lastIndexedRoot"),
                   let saved = try? DiskIndex(root: URL(fileURLWithPath: path), directory: directory) {
@@ -112,15 +127,23 @@ final class Explorer: ObservableObject {
         }
     }
 
-    func choose() {
+    func choose() { chooseFolder(inspect: false) }
+    func chooseCleanup() { chooseFolder(inspect: true) }
+    func startHomeCleanup() { startCleanup(FileManager.default.homeDirectoryForCurrentUser) }
+
+    private func chooseFolder(inspect: Bool) {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true; panel.canChooseFiles = false
-        panel.allowsMultipleSelection = false; panel.prompt = "열기"
-        if panel.runModal() == .OK, let folder = panel.url { start(folder) }
+        panel.allowsMultipleSelection = false; panel.prompt = inspect ? "검사" : "열기"
+        if inspect { panel.message = "이 폴더와 하위 폴더에서 정리 후보를 찾습니다." }
+        if panel.runModal() == .OK, let folder = panel.url { start(folder, inspect: inspect) }
     }
 
-    func start(_ root: URL, independent: Bool = false) {
+    func startCleanup(_ root: URL) { start(root, inspect: true) }
+
+    func start(_ root: URL, independent: Bool = false, inspect: Bool = false) {
         guard !movingToTrash else { return }
+        if preparingCleanup { cancel() }
         do {
             let requested = try DiskIndex(root: root, directory: directory)
             failure = nil; rebuild = nil
@@ -129,17 +152,17 @@ final class Explorer: ObservableObject {
                live.url == index.url {
                 guard (try? index.hasMap()) == true else {
                     if requested.root == index.root { rebuild = requested; return }
-                    run(requested, path: requested.root, opening: true)
+                    run(requested, path: requested.root, opening: true, inspect: inspect)
                     return
                 }
                 if try index.hasDirectory(requested.root) {
                     cancel()
                     status = "저장한 색인"
-                    show(requested.root)
+                    navigate(Visit(path: requested.root, selection: nil), direction: .visit, inspect: inspect)
                     return
                 }
             }
-            run(requested, path: requested.root, opening: true)
+            run(requested, path: requested.root, opening: true, inspect: inspect)
         } catch { failure = error.localizedDescription }
     }
 
@@ -149,37 +172,55 @@ final class Explorer: ObservableObject {
     }
 
     private func listen(_ store: DiskIndex, since: UInt64) {
+        let token = UUID()
+        monitorID = token
         monitor = nil
+        monitoring = false
         changes = FolderChanges()
         acknowledged = [:]
         autoQueue = AutoRefreshQueue()
         automaticRefreshStatus = nil
         guard watchChanges else { return }
-        monitor = FolderMonitor(store, since: since) { [weak self] events, lost in
-            self?.receiveChanges(events,lost:lost,for:store)
+        // Drain FSEvents independently of SwiftUI layout. Only normalized
+        // batches from this monitor may update the currently open map.
+        let queue = eventQueue
+        queue.async { [weak self] in
+            let stream = FolderMonitor(store,since:since,queue:queue) { [weak self] events, lost in
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.monitorID == token else { return }
+                    self.receiveChanges(events,lost:lost,for:store)
+                }
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.monitorID == token else { return }
+                self.monitor = stream
+                self.monitoring = stream != nil
+            }
         }
-        monitoring = monitor != nil
     }
 
     func receiveChanges(_ events: [(String,UInt64)], lost: UInt64?, for store: DiskIndex) {
         guard index?.url == store.url else { return }
-        var next = changes
+        let count = changes.pending.count, uncertain = changes.uncertain
         var touched = [String]()
-        if let lost { next.overflow(lost) }
+        if let lost { changes.overflow(lost) }
         for (path, id) in events {
             if acknowledged.contains(where: { id <= $0.value && DiskIndex.contained(path, in: $0.key) }) { continue }
-            next.add(path, id: id)
+            changes.add(path, id: id)
             touched.append(path)
-            if automaticRefreshEnabled && !next.uncertain {
+            if automaticRefreshEnabled && !changes.uncertain {
                 autoQueue.add(path, root:store.root)
             }
         }
         // The map keeps just 2,048 paths for display. Cleanup receives the
         // entire batch, including paths that didn't fit into that list.
         cleanup.changed(touched,index:store,lost:lost != nil)
-        changes = next
-        if next.uncertain {
-            automaticRefreshStatus = "변경 목록 불완전 · 수동 갱신 필요"
+        if count != changes.pending.count || uncertain != changes.uncertain {
+            objectWillChange.send()
+        }
+        if changes.uncertain {
+            let warning = "변경 목록 불완전 · 수동 갱신 필요"
+            if automaticRefreshStatus != warning { automaticRefreshStatus = warning }
             autoQueue = AutoRefreshQueue()
         } else { scheduleAutomaticRefresh() }
     }
@@ -194,8 +235,10 @@ final class Explorer: ObservableObject {
         run(index, path: path, opening: false)
     }
 
-    private func run(_ store: DiskIndex, path: String, opening: Bool, showPath: String? = nil, force: Bool = false, automatic: Bool = false) {
+    private func run(_ store: DiskIndex, path: String, opening: Bool, showPath: String? = nil,
+                     force: Bool = false, automatic: Bool = false, inspect: Bool = false) {
         cancel()
+        if inspect { preparingCleanup = true }
         let job = ScanJob()
         let started = FSEventsGetCurrentEventId()
         active = job; scanning = URL(fileURLWithPath: path)
@@ -227,6 +270,7 @@ final class Explorer: ObservableObject {
                         self.listen(store, since: started)
                     } else {
                         let full = path == store.root
+                        self.objectWillChange.send()
                         self.changes.acknowledge(path, through: started, full: full)
                         self.acknowledged = self.acknowledged.filter { !DiskIndex.contained($0.key, in: path) }
                         self.acknowledged[path] = started
@@ -242,7 +286,8 @@ final class Explorer: ObservableObject {
                     }
                     let kind = automatic ? "자동" : "부분"
                     self.status = reused ? "저장한 색인" : path == store.root ? "전체 색인 완료" : kind + " 갱신 완료 · " + baseName(path)
-                    self.show(opening ? (showPath ?? store.root) : self.destination)
+                    let pathToShow = opening ? (showPath ?? store.root) : self.destination
+                    self.navigate(Visit(path: pathToShow, selection: nil), direction: .visit, inspect: inspect)
                     if automatic {
                         self.automaticJob = nil
                         self.automaticRefreshStatus = self.status
@@ -253,6 +298,7 @@ final class Explorer: ObservableObject {
                 DispatchQueue.main.async {
                     guard self.active === job else { return }
                     self.active = nil; self.scanning = nil
+                    if inspect { self.preparingCleanup = false }
                     if !self.showingCleanup { self.cleanup.refreshInterrupted() }
                     if automatic && !self.automaticRefreshEnabled {
                         self.automaticJob = nil
@@ -282,15 +328,14 @@ final class Explorer: ObservableObject {
     }
 
     private var canAutoRefresh: Bool {
-        automaticRefreshEnabled && !changes.uncertain && !busy && !showingCleanup &&
-        !showingSearch && !showingReceipt && !showingReadIssues && !presentingTools &&
-        trashRequest == nil && previewURL == nil && failure == nil && rebuild == nil
+        automaticRefreshEnabled && !changes.uncertain && canStartCleanup
     }
 
     private func scheduleAutomaticRefresh() {
         guard automaticRefreshEnabled, index != nil else { return }
         if autoQueue.overflowed {
-            automaticRefreshStatus = "변경이 많아 직접 갱신이 필요합니다."
+            let warning = "변경이 많아 직접 갱신이 필요합니다."
+            if automaticRefreshStatus != warning { automaticRefreshStatus = warning }
             return
         }
         guard canAutoRefresh, !autoQueue.paths.isEmpty, autoRefreshWork == nil else { return }
@@ -348,8 +393,10 @@ final class Explorer: ObservableObject {
         guard let index, file != index.root, DiskIndex.contained(file, in: index.root) else { return }
         navigate(Visit(path: parentDir(file), selection: file), direction: .visit)
     }
-    private func navigate(_ target: Visit, direction: Direction) {
+    private func navigate(_ target: Visit, direction: Direction, inspect: Bool = false) {
         guard let index else { return }
+        if preparingCleanup && !inspect { cancel() }
+        if inspect && !preparingCleanup { preparingCleanup = true }
         let path = target.path
         reading?.cancel()
         let job = ScanJob()
@@ -382,11 +429,25 @@ final class Explorer: ObservableObject {
                     if let selection, selection != page.path, path == page.path {
                         self.selected = page.entries.firstIndex { $0.path == selection }
                     }
+                    // Only this completed request may open the sheet. A missing
+                    // directory can resolve to an ancestor when reading a map.
+                    if inspect {
+                        self.preparingCleanup = false
+                        guard page.path == path else {
+                            self.failure = "선택한 폴더를 지도에서 찾을 수 없습니다. 폴더를 갱신한 뒤 다시 검사하세요."
+                            return
+                        }
+                        if self.canStartCleanup {
+                            self.guidedCleanup = true
+                            self.showingCleanup = true
+                        }
+                    }
                 }
             } catch {
                 DispatchQueue.main.async {
                     guard self.reading === job, self.index?.url == index.url else { return }
                     self.reading = nil
+                    if inspect { self.preparingCleanup = false }
                     if error is IndexUnavailable || !FileManager.default.fileExists(atPath: index.url.path) {
                         self.rebuild = index
                     } else { self.failure = error.localizedDescription }
@@ -397,6 +458,11 @@ final class Explorer: ObservableObject {
 
     func cancel() {
         if active != nil { cleanup.refreshInterrupted() }
+        if preparingCleanup || loadingFirstPage {
+            reading?.cancel(); reading = nil
+            preparingCleanup = false
+            destination = snapshot?.path ?? ""
+        }
         active?.cancel(); active = nil; scanning = nil
         automaticJob = nil
     }

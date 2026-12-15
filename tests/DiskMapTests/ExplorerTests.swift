@@ -1,8 +1,34 @@
 import XCTest
+import Combine
 @testable import DiskMap
 
 @MainActor
 final class ExplorerTests: XCTestCase {
+    func testRepeatedWritesAdvanceWatermarksWithoutRedrawingTheMap() async throws {
+        let f = try makeFixture()
+        defer { f.clean() }
+        let ex = Explorer(directory:f.cache,defaults:f.defaults,watchChanges:false)
+        ex.start(f.root)
+        try await expect { ex.snapshot?.path == f.root.path && !ex.busy }
+        let index = try XCTUnwrap(ex.index)
+        let path = index.root + "/a"
+        var publications = 0
+        let watch = ex.objectWillChange.sink { publications += 1 }
+        defer { watch.cancel() }
+        for id in 1...100 { ex.receiveChanges([(path,UInt64(id))],lost:nil,for:index) }
+        XCTAssertEqual(ex.changes.pending[path],100)
+        XCTAssertEqual(publications,1)
+        ex.receiveChanges([],lost:101,for:index)
+        XCTAssertTrue(ex.changes.uncertain)
+        let firstGap = publications
+        for id in 102...200 { ex.receiveChanges([(path,UInt64(id))],lost:UInt64(id),for:index) }
+        XCTAssertEqual(publications,firstGap)
+        var state = ex.changes
+        state.acknowledge(index.root,through:199,full:true)
+        XCTAssertTrue(state.uncertain)
+        XCTAssertEqual(state.pending[path],200)
+    }
+
     func testSearchIsLiteralUnicodeBoundedAndOnlyUsesIndex() throws {
         let f = try makeFixture()
         defer { f.clean() }

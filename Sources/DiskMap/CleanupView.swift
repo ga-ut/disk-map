@@ -36,6 +36,7 @@ struct CleanupView: View {
     @State private var worktreesOnly = false
     @State private var query = ""
     @State private var pending: TrashRequest?
+    @State private var proposal: CleanupProposal?
     @State private var changes = false
     @State private var readIssues = false
     @State private var selected: String?
@@ -94,7 +95,7 @@ struct CleanupView: View {
             HStack {
                 if explorer.movingToTrash {
                     ProgressView().controlSize(.small)
-                    Text("다시 검사한 뒤 휴지통으로 이동 중…")
+                    Text("다시 검사한 뒤 선택한 항목을 처리하는 중…")
                 } else if explorer.scanning != nil || (model.loading && model.catalog != nil) {
                     ProgressView().controlSize(.small)
                     Text("변경된 항목을 색인에 반영하는 중…")
@@ -121,17 +122,22 @@ struct CleanupView: View {
                         .foregroundStyle(.teal).help("이 창에서 옮긴 항목의 색인 용량입니다. 디스크 상태에서 여유 공간을 확인하세요.")
                 }
                 Button("증가 원인") { changes = true }.disabled(working)
-                Button("닫기") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("닫기") { dismiss() }.keyboardShortcut(.cancelAction).disabled(explorer.movingToTrash)
             }.font(.callout).padding(14)
         }
         .frame(width:860,height:596)
         .task {
             monitor.sample()
-            model.open(store,scope:data.path)
-            while !Task.isCancelled {
-                do { try await Task.sleep(nanoseconds:10_000_000_000) } catch { return }
-                model.expire()
+            model.open(store,scope:data.path,monitored:explorer.monitoring,guided:explorer.guidedCleanup)
+        }
+        .task(id:model.nextExpiry) {
+            // No polling when idle. Batch nearby deadlines within one second.
+            guard let deadline = model.nextExpiry else { return }
+            while deadline.timeIntervalSinceNow > 0 {
+                let seconds = min(600,max(1,deadline.timeIntervalSinceNow.rounded(.up)))
+                do { try await Task.sleep(for:.seconds(seconds)) } catch { return }
             }
+            if !Task.isCancelled { model.expire() }
         }
         .onDisappear { model.close() }
         .onChange(of:filter) { _ in
@@ -142,6 +148,9 @@ struct CleanupView: View {
             monitor.sample()
         }
         .sheet(isPresented:$changes) { ChangeView(data:data,explorer:explorer,pending:false) }
+        .sheet(item:$proposal,onDismiss:{ monitor.sample() }) { selection in
+            CleanupBatchView(proposal:selection,store:store,explorer:explorer,model:model)
+        }
         .sheet(isPresented:$readIssues) { ReadIssueView(store:store, data:data, explorer:explorer) }
         .onChange(of:explorer.snapshot?.path) { next in if next != data.path { dismiss() } }
         .onChange(of:explorer.index?.url) { if $0 != store.url { dismiss() } }
@@ -155,14 +164,14 @@ struct CleanupView: View {
     }
 
     private func summary(_ catalog: CleanupCatalog) -> some View {
-        let eligible = catalog.items.filter { model.reviews[$0.id]?.permit != nil }
+        let eligible = catalog.items.filter(model.isCandidate)
         return HStack(spacing:18) {
             stat("시동 디스크 여유",monitor.reading.map { byteText($0.free) } ?? "—")
             Divider().frame(height:34)
             stat("분류한 항목 \(catalog.items.count.formatted())개",byteText(catalog.items.reduce(0){ $0 + $1.bytes }))
             Divider().frame(height:34)
-            stat("검사한 정리 후보 \(eligible.count)개",byteText(eligible.reduce(0){ $0 + $1.bytes }))
-                .help("검사한 항목의 색인 용량입니다. 실제 늘어나는 여유 공간과 다를 수 있습니다.")
+            stat("정리 후보 \(eligible.count.formatted())개",byteText(eligible.reduce(0){ $0 + $1.bytes }))
+                .help("이전 후보를 포함한 마지막 검사 결과입니다. 실제 늘어나는 여유 공간과 다를 수 있습니다.")
             Spacer()
             TextField(tab == 0 ? "경로 검색" : "프로젝트 검색",text:$query)
                 .textFieldStyle(.roundedBorder).frame(width:155)
@@ -177,7 +186,7 @@ struct CleanupView: View {
 
     private func items(_ catalog: CleanupCatalog) -> some View {
         let matches = matching(catalog)
-        let rows = candidates ? matches.filter { model.reviews[$0.id]?.permit != nil } : matches
+        let rows = candidates ? matches.filter(model.isCandidate) : matches
         return HStack(spacing:0) {
             ScrollView {
                 VStack(spacing:3) {
@@ -191,8 +200,12 @@ struct CleanupView: View {
             VStack(spacing:0) {
                 HStack {
                     Toggle("정리 후보만",isOn:$candidates).toggleStyle(.checkbox)
+                        .help("마지막 검사에서 후보였던 항목을 표시합니다. 전체 검사 진행에는 영향을 주지 않습니다.")
                     Text("\(rows.count.formatted())개").font(.caption).foregroundStyle(.secondary)
-                    if !model.restored.isEmpty {
+                    if !model.previous.isEmpty {
+                        Text("재확인 대기 \(model.previous.count.formatted())개").font(.caption).foregroundStyle(.orange)
+                            .help("변경되었거나 최신 상태를 확인할 수 없어 이전 결과를 표시합니다. 검사가 멈춰 있으면 ‘이어서 검사’를 누르세요.")
+                    } else if !model.restored.isEmpty {
                         Text("최근 결과 \(model.restored.count.formatted())개").font(.caption).foregroundStyle(.secondary)
                             .help("이전에 검사한 결과를 재사용했습니다. 휴지통으로 옮기기 직전에 다시 검사합니다.")
                     }
@@ -200,8 +213,10 @@ struct CleanupView: View {
                     if project != nil { Button("프로젝트 필터 해제") { project = nil } }
                     if model.progress != nil || (model.paused && model.remainingCount > 0) {
                         CleanupProgress(model:model)
+                    } else if model.remainingCount > model.previous.count {
+                        Text("미검사 \((model.remainingCount - model.previous.count).formatted())개").foregroundStyle(.secondary)
                     } else if model.remainingCount > 0 {
-                        Text("미검사 \(model.remainingCount.formatted())개").foregroundStyle(.secondary)
+                        Text("검사 기록 \(model.totalCount.formatted())개").foregroundStyle(.secondary)
                     } else if model.totalCount > 0 {
                         Label("검사 완료 \(model.totalCount.formatted())개",systemImage:"checkmark.circle")
                             .foregroundStyle(.teal)
@@ -215,15 +230,52 @@ struct CleanupView: View {
                     List(rows) { item in itemRow(item) }.listStyle(.plain).buttonStyle(.borderless)
                 }
                 Divider()
-                Text("창을 닫아도 앱이 실행 중이면 검사가 이어집니다. 휴지통으로 옮기기 전에는 다시 확인합니다.")
-                    .font(.caption).foregroundStyle(.secondary).padding(10)
+                selectionBar(rows)
             }
         }
     }
 
+    private func selectionBar(_ rows: [CleanupItem]) -> some View {
+        let ready = rows.filter { CleanupPlan.eligible($0,review:model.reviews[$0.id]) }
+        let expired = rows.filter { model.isCandidate($0) && model.reviews[$0.id]?.permit == nil }
+        let filtered = group != nil || project != nil || !query.isEmpty || candidates
+        return HStack(spacing:12) {
+            Image(systemName:"sparkles").font(.title2).foregroundStyle(.teal)
+            VStack(alignment:.leading,spacing:3) {
+                if !ready.isEmpty {
+                    Text("자동 정리 대상 \(ready.count.formatted())개 · 최대 \(byteText(ready.reduce(0) { $0 + $1.bytes }))")
+                        .font(.headline).monospacedDigit()
+                    Text(filtered ? "필터에 맞는 항목만 검토합니다." : "큰 항목부터 선택합니다. 검토 후 직접 승인하세요.")
+                } else if model.progress != nil {
+                    Text("재생성 가능한 폴더를 검사하고 있습니다.").font(.headline)
+                    Text("창을 닫아도 앱을 실행하는 동안 검사가 이어집니다.")
+                } else if !expired.isEmpty {
+                    Text("이전 후보 \(expired.count)개").font(.headline)
+                    Text("다시 검사한 뒤 자동 정리에 포함할 수 있습니다.")
+                } else {
+                    Text("이 범위에서 자동으로 선택할 폴더가 없습니다.").font(.headline)
+                    Text("사용 중이거나 용도가 불확실한 항목은 개별 검토에 남습니다.")
+                }
+            }.font(.caption).lineLimit(2)
+            Spacer(minLength:0)
+            if !expired.isEmpty && model.progress == nil {
+                Button("이전 후보 재검사") { model.check(expired) }.disabled(working)
+            }
+            if !ready.isEmpty {
+                Button("자동 정리 검토…") {
+                    model.expire()
+                    let plan = CleanupPlan(items:rows,reviews:model.reviews)
+                    if !plan.permits.isEmpty {
+                        proposal = CleanupProposal(plan:plan,scope:data.path,filtered:filtered)
+                    }
+                }.buttonStyle(.borderedProminent).disabled(working)
+            }
+        }.padding(.horizontal,14).padding(.vertical,10).background(Color.teal.opacity(0.055))
+    }
+
     private func groupRow(_ kind: CleanupKind?,total:Int64,count:Int) -> some View {
         Button {
-            group = kind; project = nil; selected = nil; query = ""; candidates = false
+            group = kind; project = nil; selected = nil; query = ""
         } label: {
             HStack(spacing:8) {
                 Image(systemName:kind?.icon ?? "square.grid.2x2").foregroundStyle(Color.teal).frame(width:18)
@@ -238,7 +290,8 @@ struct CleanupView: View {
     }
 
     private func itemRow(_ item: CleanupItem) -> some View {
-        let review = model.reviews[item.id]
+        let review = model.displayedReview(item)
+        let stale = model.previous[item.id] != nil || (review?.assessment.risk == .candidate && review?.permit == nil)
         let expanded = selected == item.id
         return VStack(alignment:.leading,spacing:6) {
             HStack(spacing:10) {
@@ -256,7 +309,11 @@ struct CleanupView: View {
                         Spacer(minLength:2)
                     }.contentShape(Rectangle())
                 }.buttonStyle(.plain).help(item.id)
-                if let status = review?.assessment {
+                if stale {
+                    Text(model.isCandidate(item) ? "이전 후보" : "재확인 필요")
+                        .font(.caption.weight(.medium)).foregroundStyle(.orange)
+                        .help("이전 검사 결과입니다. 이 항목만 다시 검사할 수 있습니다.")
+                } else if let status = review?.assessment {
                     Text(status.risk.title).font(.caption.weight(.medium)).foregroundStyle(status.risk.color)
                         .help(status.reason)
                 }
@@ -269,8 +326,12 @@ struct CleanupView: View {
             if expanded {
                 VStack(alignment:.leading,spacing:6) {
                     Text(verbatim:item.id).font(.caption).textSelection(.enabled).fixedSize(horizontal:false,vertical:true)
-                    if let review { Text(review.assessment.reason).foregroundStyle(review.assessment.risk.color) }
-                    if model.restored.contains(item.id) {
+                    if stale, let review {
+                        Text("이전 검사 \(review.inspectedAt.formatted(date:.abbreviated,time:.shortened)) · \(review.assessment.risk.title)")
+                        Text(model.previous[item.id] != nil ? "최신 상태를 확인하려면 이 항목을 다시 검사하세요." :
+                            "검사 확인 후 10분이 지났습니다. 휴지통으로 옮기려면 이 항목을 다시 검사하세요.").foregroundStyle(.orange)
+                    } else if let review { Text(review.assessment.reason).foregroundStyle(review.assessment.risk.color) }
+                    if !stale && model.restored.contains(item.id) {
                         Label("최근 검사 결과 · 이동 직전에 다시 확인합니다.",systemImage:"clock.arrow.circlepath")
                             .font(.caption).foregroundStyle(.secondary)
                     }
@@ -283,7 +344,7 @@ struct CleanupView: View {
                         Spacer()
                         Button("Finder") { explorer.reveal(item.id) }
                         Button("이 항목 갱신") { model.pauseForRefresh(); explorer.refreshItem(item.id) }.disabled(working)
-                        if let permit = review?.permit {
+                        if let permit = model.reviews[item.id]?.permit {
                             Button("휴지통으로 이동…") {
                                 do { pending = try TrashRequest(store:store,entry:item.entry,permit:permit) }
                                 catch { model.changed([item.id],index:store); model.issue = error.localizedDescription }

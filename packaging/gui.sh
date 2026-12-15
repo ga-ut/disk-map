@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-tag=${FSQ_RELEASE_TAG:-v0.9.1}
+tag=${FSQ_RELEASE_TAG:-v0.10.0}
 if [[ ! "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
     echo "invalid FSQ_RELEASE_TAG '$tag' (expected vMAJOR.MINOR.PATCH with numeric components and no leading zeros)" >&2
     exit 2

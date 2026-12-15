@@ -41,6 +41,7 @@ struct SpaceReceipt: Identifiable {
     let bytes: Int64
     let before: DiskSpace?
     let after: DiskSpace?
+    var permanent = false
     let time = Date()
     var delta: Int64? {
         guard let before, let after else { return nil }

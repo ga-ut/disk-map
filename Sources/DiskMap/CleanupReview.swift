@@ -32,8 +32,9 @@ struct CleanupPermit {
     let item: CleanupItem
     let signature: Data
 
-    func validate(_ store: DiskIndex) throws {
-        let current = try CleanupReview.inspect(item, store:store, probe:CleanupProbe.capture(watchedRoot:store.root))
+    func validate(_ store: DiskIndex, batch: Bool = false) throws {
+        let current = try CleanupReview.inspect(item, store:store, probe:CleanupProbe.capture(watchedRoot:store.root),
+                                                devices:[:],batch:batch)
         guard current.assessment.risk == .candidate, let next = current.permit else {
             throw IndexError(current.assessment.reason)
         }
@@ -46,6 +47,13 @@ struct CleanupReview {
     var permit: CleanupPermit?
     var modified: Date?
     var inspectedAt = Date()
+    var batchEligible: Bool?
+
+    var forDisplayOnly: Self {
+        var copy = self
+        copy.permit = nil
+        return copy
+    }
 
     static func sdkActivity(_ item:CleanupItem, cache:URL) -> CleanupAssessment {
         // Clang's SDK stat cache is an activity hint, not proof of disuse.
@@ -89,6 +97,11 @@ struct CleanupReview {
 
     static func inspect(_ item: CleanupItem, store: DiskIndex, probe: CleanupProbe,
                         devices: [String:SimulatorState] = [:]) throws -> Self {
+        try inspect(item,store:store,probe:probe,devices:devices,batch:false)
+    }
+
+    static func inspect(_ item: CleanupItem, store: DiskIndex, probe: CleanupProbe,
+                        devices: [String:SimulatorState], batch: Bool) throws -> Self {
         func result(_ risk: CleanupRisk, _ reason: String) -> Self {
             Self(assessment: .init(risk:risk, reason:reason))
         }
@@ -110,6 +123,10 @@ struct CleanupReview {
         let stamp = Date(timeIntervalSince1970: Double(live.st_mtimespec.tv_sec))
         let first = probe.assess(path:item.id, project:item.project, regenerable:marker(for:item), modified:stamp)
         guard first.risk == .candidate else { return Self(assessment:first, modified:stamp) }
+        var automatic = BatchEvidence.verifies(item)
+        if batch && !automatic {
+            return result(.protected,"재생성에 필요한 파일을 확인할 수 없습니다.")
+        }
 
         // Inspect only the proposed directory. The scanner doesn't follow symbolic links.
         let mounts = StartupScan.exclusions()
@@ -124,6 +141,7 @@ struct CleanupReview {
             var buffer = Data(directory.utf8)
             for file in files {
                 if file.name == ".git" || file.device != live.st_dev { protected = true; return }
+                if automatic && BatchEvidence.sensitive(file.name) { automatic = false }
                 latest = max(latest, Int(file.mtime))
                 count += 1
                 if count > 500_000 { tooLarge = true; return }
@@ -141,6 +159,7 @@ struct CleanupReview {
             return result(.protected, "하위 저장소나 다른 볼륨이 들어 있습니다.")
         }
         for i in tree.dirs.indices {
+            if automatic && BatchEvidence.sensitive(baseName(tree.dirs[i])) { automatic = false }
             latest = max(latest, Int(tree.dirMtime[i]))
             digest.update(data:Data("\(tree.dirs[i])\u{0}\(tree.dirMtime[i])".utf8))
         }
@@ -149,6 +168,8 @@ struct CleanupReview {
         if Date().timeIntervalSince(modified) < 86_400 {
             return Self(assessment:.init(risk:.review,reason:"최근 24시간 이내에 변경된 파일이나 폴더가 있습니다."),modified:modified)
         }
-        return Self(assessment:first, permit: CleanupPermit(item:item, signature:Data(digest.finalize())), modified:modified)
+        if batch && !automatic { return result(.protected,"별도로 검토할 설정이나 데이터가 있습니다.") }
+        return Self(assessment:first, permit: CleanupPermit(item:item, signature:Data(digest.finalize())),
+                    modified:modified,batchEligible:automatic)
     }
 }

@@ -7,6 +7,26 @@ import FSQScan
 final class CleanupModel: ObservableObject {
     @Published private(set) var catalog: CleanupCatalog?
     @Published private(set) var reviews = [String:CleanupReview]()
+    // Never used to move a folder, persist a permit or decide what to skip.
+    // Keep the last result on screen until a replacement actually arrives.
+    @Published private(set) var previous = [String:CleanupReview]()
+    @Published private(set) var nextExpiry: Date?
+
+    func displayedReview(_ item: CleanupItem) -> CleanupReview? {
+        reviews[item.id] ?? previous[item.id]
+    }
+
+    func isCandidate(_ item: CleanupItem) -> Bool {
+        displayedReview(item)?.assessment.risk == .candidate
+    }
+
+    func stillApproved(_ permit: CleanupPermit, in index: DiskIndex, now: Date = Date()) -> Bool {
+        let item = permit.item
+        guard store?.url == index.url, DiskIndex.contained(item.id,in:scope),
+              let deadline = cache.permitDeadline(item.id,index:index), now < deadline,
+              let live = reviews[item.id], CleanupPlan.eligible(item,review:live) else { return false }
+        return live.permit?.signature == permit.signature
+    }
     @Published var issue: String?
     @Published private(set) var progress: String?
     @Published private(set) var restored = Set<String>()
@@ -34,10 +54,11 @@ final class CleanupModel: ObservableObject {
     private var lastPublication: TimeInterval = 0
     private var readID = UUID()
     private var passID = UUID()
-    private var loadedAt = Date.distantPast
     private var scope = ""
     private var store: DiskIndex?
     private var visible = false
+    private var monitored = false
+    private var startupRecoveryUntil: TimeInterval = 0
     private var needsReload = false
     private var refreshing = false
     private var removedPath: String?
@@ -62,26 +83,30 @@ final class CleanupModel: ObservableObject {
 
     deinit { read?.cancel(); job?.cancel(); scheduled?.cancel(); retry?.cancel() }
 
-    func open(_ index: DiskIndex, scope: String) {
+    func open(_ index: DiskIndex, scope: String, monitored: Bool = false, guided: Bool = false) {
         if store?.url != index.url { detach() }
+        if !visible || self.scope != scope {
+            startupRecoveryUntil = guided ? ProcessInfo.processInfo.systemUptime + 8 : 0
+        }
         visible = true
+        self.monitored = monitored
         if self.scope != scope {
             stopJobs()
             restoredHistory = false
             retried = []; refreshing = false
-            catalog = nil; reviews = [:]; restored = []
+            catalog = nil; reviews = [:]; previous = [:]; restored = []; nextExpiry = nil
             movedCount = 0; movedBytes = 0; removedPath = nil
             self.scope = scope
             store = index
         }
-        // Neither a second sheet appearance nor a ten-minute catalog timeout
-        // should restart a pass the user left running.
+        // A second sheet appearance must not restart a pass the user left running.
         if loading || refreshing { return }
         if job != nil && !needsReload { expire(); restored = Set(reviews.keys); return }
         cancelRetry()
         retried = []
-        let age = Date().timeIntervalSince(loadedAt)
-        if let catalog, !needsReload, (0..<600).contains(age) {
+        // Only a committed index update changes the catalog. An expired
+        // permission doesn't require classifying the entire disk again.
+        if let catalog, !needsReload {
             // Preserve stable results before the shorter memory TTL removes
             // them. Volatile rows (busy or unknown) always need new checks.
             save(force:true)
@@ -104,6 +129,7 @@ final class CleanupModel: ObservableObject {
 
     func close() {
         visible = false
+        startupRecoveryUntil = 0
         scheduled?.cancel(); scheduled = nil
         save(force:true)
     }
@@ -120,7 +146,7 @@ final class CleanupModel: ObservableObject {
         stopJobs()
         visible = false; paused = false; needsReload = false; refreshing = false
         store = nil; scope = ""; catalog = nil; issue = nil
-        reviews = [:]; restored = []; cache.clear()
+        reviews = [:]; previous = [:]; restored = []; nextExpiry = nil; cache.clear()
         checkpoint = nil; restoredHistory = false; replayChanges = []
         lastWrite = 0; historyDirty = false
     }
@@ -131,28 +157,50 @@ final class CleanupModel: ObservableObject {
         read?.cancel(); read = nil; loading = false
     }
 
-    private func restore(_ catalog: CleanupCatalog, index: DiskIndex) {
+    private func restore(_ catalog: CleanupCatalog, index: DiskIndex, replacing old: CleanupCatalog? = nil) {
         var saved = [String:CleanupReview]()
         let now = Date()
+        var earliest: Date?
+        let oldItems = old.map { Dictionary(uniqueKeysWithValues:$0.items.map { ($0.id,$0) }) }
+        var waiting = [String:CleanupReview]()
         for item in catalog.items {
-            if let review = cache.lookup(item,index:index,now:now) { saved[item.id] = review }
+            if let review = cache.lookup(item,index:index,now:now,monitored:monitored) {
+                saved[item.id] = review
+                if review.permit != nil, let deadline = cache.permitDeadline(item.id,index:index) {
+                    earliest = min(earliest ?? deadline,deadline)
+                }
+            } else if let review = displayedReview(item),
+                      oldItems == nil || oldItems?[item.id].map({ CleanupReviewCache.matches($0,item) }) == true {
+                waiting[item.id] = review.forDisplayOnly
+            }
         }
+        nextExpiry = earliest
+        previous = waiting
         reviews = saved
         restored = Set(saved.keys)
     }
 
-    // Keep non-actionable explanations visible during this visit. Never keep
-    // the move button enabled for expired permits, even during a long pass.
-    func expire() {
-        guard visible, let store, let catalog, !reviews.isEmpty else { return }
-        let now = Date()
-        for item in catalog.items where reviews[item.id]?.permit != nil {
-            if cache.lookup(item,index:store,now:now) == nil {
-                restored.remove(item.id)
-                reviews[item.id] = CleanupReview(assessment:.init(risk:.review,
-                    reason:"검사한 지 10분이 지났습니다. 다시 검사하면 최신 상태를 확인할 수 있습니다."))
+    private func trackExpiry(_ path: String, index: DiskIndex) {
+        if let deadline = cache.permitDeadline(path,index:index), deadline < (nextExpiry ?? .distantFuture) {
+            nextExpiry = deadline
+        }
+    }
+
+    // Expiry affects the action, not the classification or persisted digest.
+    // Observe the earliest deadline and publish one update for a whole batch.
+    func expire(now: Date = Date()) {
+        guard visible, let store, let deadline = nextExpiry, deadline <= now else { return }
+        var earliest: Date?
+        var updated = reviews
+        for (path,review) in reviews where review.permit != nil {
+            if let end = cache.permitDeadline(path,index:store), end > now {
+                earliest = min(earliest ?? end,end)
+            } else {
+                updated[path] = review.forDisplayOnly
             }
         }
+        nextExpiry = earliest
+        reviews = updated
     }
 
     private func load(replacing item: CleanupItem? = nil) {
@@ -160,7 +208,7 @@ final class CleanupModel: ObservableObject {
         stopJobs()
         let token = readID, scope = self.scope, old = catalog
         issue = nil; loading = true; needsReload = true
-        if item == nil { catalog = nil; catalogReads += 1 }
+        if item == nil { catalogReads += 1 }
         read = Task { [weak self] in
             let task = Task.detached(priority:.userInitiated) {
                 if let item, let old, let patch = try old.refreshing(item,in:store) { return (patch,true) }
@@ -174,12 +222,11 @@ final class CleanupModel: ObservableObject {
                 self.loading = false
                 self.needsReload = false
                 self.catalog = catalog
-                self.loadedAt = Date()
-                self.restore(catalog,index:store)
+                self.restore(catalog,index:store,replacing:old)
                 self.startMissing(first:item?.id)
             } catch {
                 guard let self, token == self.readID, !Task.isCancelled else { return }
-                self.catalog = nil; self.loading = false
+                self.loading = false
                 self.issue = error.localizedDescription
             }
         }
@@ -230,7 +277,7 @@ final class CleanupModel: ObservableObject {
     }
 
     func focus(_ items: [CleanupItem]) {
-        guard visible, !loading, !paused else { return }
+        guard visible, !loading, !paused, !pending.isEmpty else { return }
         scheduled?.cancel()
         scheduled = Task { [weak self] in
             do { try await Task.sleep(nanoseconds:250_000_000) } catch { return }
@@ -249,19 +296,20 @@ final class CleanupModel: ObservableObject {
     private func prioritize(_ items: [CleanupItem], force: Bool) {
         guard let store, let catalog, visible, !loading, !refreshing, !items.isEmpty else { return }
         let requested = Set(items.map(\.id))
-        let selected = catalog.items.filter {
-            requested.contains($0.id) && active[$0.id] == nil &&
-                (force || (reviews[$0.id] == nil && buffered[$0.id] == nil))
+        if !force {
+            // Searching and expanding can only reorder work already queued.
+            let selected = pending.filter { requested.contains($0.id) }
+            guard !selected.isEmpty else { return }
+            pending.removeAll { requested.contains($0.id) }
+            pending.append(contentsOf:selected)
+            return
         }
+        let selected = catalog.items.filter { requested.contains($0.id) && active[$0.id] == nil }
         guard !selected.isEmpty else { return }
-        changedRows.subtract(requested)
-        if force {
-            for item in selected {
-                cache.invalidate(item.id,index:store)
-                if !restoredHistory { replayChanges.insert(item.id) }
-            }
-            discard(Set(selected.map(\.id)))
-        }
+        let paths = selected.map(\.id)
+        changedRows.subtract(paths)
+        if !restoredHistory { replayChanges.formUnion(paths) }
+        discard(cache.invalidate(paths:paths,index:store).union(paths))
         pending.removeAll { requested.contains($0.id) }
         pending.append(contentsOf:selected.reversed())
         start()
@@ -351,6 +399,8 @@ final class CleanupModel: ObservableObject {
         // A file may have changed while history was replaying off the main actor.
         let removed = cache.invalidate(paths:Array(replayChanges),index:store)
         let valid = saved.filter { !removed.contains($0.key) }
+        for (path,review) in valid where review.permit != nil { trackExpiry(path,index:store) }
+        if !previous.isEmpty { previous = previous.filter { valid[$0.key] == nil } }
         reviews.merge(valid) { current,_ in current }
         restored.formUnion(valid.keys)
         pending.removeAll { valid[$0.id] != nil }
@@ -366,6 +416,7 @@ final class CleanupModel: ObservableObject {
         guard token == passID, let store, active.removeValue(forKey:item.id) != nil,
               invalid.remove(item.id) == nil else { return }
         cache.store(result,for:item,index:store)
+        if result.permit != nil { trackExpiry(item.id,index:store) }
         historyDirty = true
         buffered[item.id] = result
         publish(force:false)
@@ -376,6 +427,11 @@ final class CleanupModel: ObservableObject {
     private func publish(force: Bool) {
         let now = ProcessInfo.processInfo.systemUptime
         if !buffered.isEmpty && (force || now - lastPublication >= (visible ? 0.35 : 0.75)) {
+            if !previous.isEmpty {
+                var waiting = previous
+                for path in buffered.keys { waiting.removeValue(forKey:path) }
+                previous = waiting
+            }
             reviews.merge(buffered) { _,new in new }
             buffered.removeAll(keepingCapacity:true)
             lastPublication = now
@@ -408,27 +464,59 @@ final class CleanupModel: ObservableObject {
 
     private func discard(_ paths: Set<String>) {
         guard !paths.isEmpty else { return }
-        for path in paths { buffered.removeValue(forKey:path) }
-        reviews = reviews.filter { !paths.contains($0.key) }
-        restored.subtract(paths)
+        var waiting = previous, current = reviews
+        var changed = false
+        for path in paths {
+            let ready = current.removeValue(forKey:path)
+            if let review = buffered.removeValue(forKey:path) ?? ready {
+                waiting[path] = review.forDisplayOnly
+                changed = true
+            }
+        }
+        if changed {
+            previous = waiting
+            reviews = current
+            restored.subtract(paths)
+        }
         historyDirty = true
     }
 
     func changed(_ paths: [String], index: DiskIndex, lost: Bool = false) {
-        invalidate(paths,index:index,lost:lost,allowRetry:true)
+        guard store?.url == index.url else { return }
+        let coversScope = paths.contains { DiskIndex.contained(scope,in:$0) }
+        // A new stream may deliver a covering event just after the first
+        // results arrive. Always revoke actions. Only during guided startup,
+        // retry a small fresh set once, never a restored disk-wide catalog.
+        var recover = Set<String>()
+        if (coversScope || lost), visible, !paused, !refreshing,
+           ProcessInfo.processInfo.systemUptime < startupRecoveryUntil {
+            recover = Set(reviews.keys).subtracting(restored).union(buffered.keys)
+                .union(active.keys).union(changedRows).subtracting(retried)
+        }
+        if coversScope { cancelRetry() }
+        invalidate(paths,index:index,lost:lost,allowRetry:!coversScope)
+        if !recover.isEmpty, recover.count <= 64 {
+            changedRows.formUnion(recover)
+            scheduleRetry()
+        }
     }
 
     private func invalidate(_ paths: [String], index: DiskIndex, lost: Bool = false, allowRetry: Bool = false) {
         guard store?.url == index.url else { return }
         if lost {
-            if allowRetry { changedRows.formUnion(reviews.keys); changedRows.formUnion(buffered.keys) }
-            cache.clear(); reviews = [:]; restored = []; buffered = [:]
+            // A real gap makes every action unsafe. Keep the rows visible
+            // and wait for an explicit resume instead of looping over a disk.
+            cancelRetry()
+            let hadCache = cache.count > 0 || !restoredHistory
+            discard(Set(reviews.keys).union(buffered.keys))
+            cache.clear(); nextExpiry = nil
             invalid.formUnion(active.keys)
             restoredHistory = true; replayChanges = []
             // Future reviews start after this gap. Do not replay a known
             // gap indefinitely on every subsequent launch.
             if persist { checkpoint = CleanupHistory.checkpoint() }
-            historyDirty = true; save(force:true)
+            if hadCache { historyDirty = true; save(force:true) }
+            return
         } else {
             if !restoredHistory && persist {
                 replayChanges.formUnion(paths)
@@ -443,13 +531,12 @@ final class CleanupModel: ObservableObject {
             guard !paths.isEmpty, cache.count > 0 || !active.isEmpty else { return }
             let removed = cache.invalidate(paths:paths,index:index)
             discard(removed)
-            if allowRetry { changedRows.formUnion(removed) }
+            if allowRetry { changedRows.formUnion(removed.filter { reviews[$0] == nil && previous[$0] != nil }) }
             for item in active.values where paths.contains(where:{ CleanupReviewCache.affected(item,by:$0) }) {
-                invalid.insert(item.id)
+                if invalid.insert(item.id).inserted && allowRetry { changedRows.insert(item.id) }
             }
         }
         if allowRetry {
-            changedRows.formUnion(invalid)
             changedRows.subtract(retried)
             scheduleRetry()
         }
@@ -480,6 +567,7 @@ final class CleanupModel: ObservableObject {
     func moved(_ item: CleanupItem, index: DiskIndex) {
         guard store?.url == index.url else { return }
         invalidate([item.id],index:index)
+        previous.removeValue(forKey:item.id)
         changedRows.remove(item.id)
         pending.removeAll { $0.id == item.id }
         if let catalog, catalog.items.contains(where:{ $0.id == item.id }) {
@@ -489,6 +577,19 @@ final class CleanupModel: ObservableObject {
             movedBytes += item.bytes
         }
         issue = nil
+    }
+
+    func finishBatch(_ moved: [CleanupItem], skipped: [String], index: DiskIndex, indexFailed: Bool) {
+        guard store?.url == index.url else { return }
+        let paths = Set(moved.map(\.id))
+        invalidate(Array(paths) + skipped,index:index)
+        changedRows.subtract(paths)
+        changedRows.subtract(skipped)
+        pending.removeAll { paths.contains($0.id) }
+        previous = previous.filter { !paths.contains($0.key) }
+        if !moved.isEmpty { catalog = catalog?.removingBatch(moved) }
+        if indexFailed { needsReload = true }
+        save(force:true)
     }
 
     func indexChanged(_ path: String, index: DiskIndex) {
