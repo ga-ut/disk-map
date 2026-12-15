@@ -8,7 +8,7 @@ on:
     inputs:
       tag:
         description: Version to rehearse without creating a tag or release
-        default: v0.10.0
+        default: v0.10.1
         required: true
         type: string
       sign:

@@ -21,14 +21,17 @@ struct CleanupProgress: View {
     @ObservedObject var model: CleanupModel
 
     var body: some View {
-        let count = "\(model.completedCount.formatted()) / \(model.totalCount.formatted())개"
-        ProgressView(value:Double(model.completedCount),total:Double(max(1,model.totalCount)))
-            .frame(width:80).accessibilityLabel("전체 검사 진행률")
-        if let progress = model.progress, !progress.hasPrefix("검사 중") {
+        let retry = model.recheckTotal > 0
+        let count = "\(model.recordedCount.formatted()) / \(model.totalCount.formatted())개"
+        ProgressView(value:Double(retry ? model.rechecked : model.recordedCount),
+                     total:Double(max(1,retry ? model.recheckTotal : model.totalCount)))
+            .frame(width:80).accessibilityLabel(retry ? "재확인 진행률" : "전체 검사 진행률")
+        if let progress = model.progress, !progress.hasPrefix("검사 중") && !progress.hasPrefix("재확인 중") {
             Text(progress).lineLimit(1).help(count)
         } else {
-            Text((model.progress != nil ? "검사 중  " : "일시정지  ") + count)
+            Text(model.progress != nil ? model.progressText : "일시정지  " + count)
                 .monospacedDigit().lineLimit(1)
+                .help("전체 검사 기록 " + count + " · 재확인이 필요한 항목도 포함합니다.")
         }
     }
 }
@@ -40,7 +43,8 @@ struct CleanupControl: View {
         if model.progress != nil {
             Button("일시정지",action:model.cancel)
         } else if model.remainingCount > 0 {
-            Button("이어서 검사",action:model.resume)
+            Button(model.recordedCount == model.totalCount ? "이전 결과 재검사" : "이어서 검사",action:model.resume)
+                .help("이전 결과와 아직 검사하지 않은 항목을 모두 확인합니다.")
         }
     }
 }

@@ -203,8 +203,8 @@ struct CleanupView: View {
                         .help("마지막 검사에서 후보였던 항목을 표시합니다. 전체 검사 진행에는 영향을 주지 않습니다.")
                     Text("\(rows.count.formatted())개").font(.caption).foregroundStyle(.secondary)
                     if !model.previous.isEmpty {
-                        Text("재확인 대기 \(model.previous.count.formatted())개").font(.caption).foregroundStyle(.orange)
-                            .help("변경되었거나 최신 상태를 확인할 수 없어 이전 결과를 표시합니다. 검사가 멈춰 있으면 ‘이어서 검사’를 누르세요.")
+                        Text("이전 결과 \(model.previous.count.formatted())개").font(.caption).foregroundStyle(.orange)
+                            .help("변경 알림으로 현재 상태를 확정할 수 없는 항목입니다. 마지막 판정만 표시하고, 다시 검사하기 전에는 정리에 사용하지 않습니다.")
                     } else if !model.restored.isEmpty {
                         Text("최근 결과 \(model.restored.count.formatted())개").font(.caption).foregroundStyle(.secondary)
                             .help("이전에 검사한 결과를 재사용했습니다. 휴지통으로 옮기기 직전에 다시 검사합니다.")
@@ -216,7 +216,7 @@ struct CleanupView: View {
                     } else if model.remainingCount > model.previous.count {
                         Text("미검사 \((model.remainingCount - model.previous.count).formatted())개").foregroundStyle(.secondary)
                     } else if model.remainingCount > 0 {
-                        Text("검사 기록 \(model.totalCount.formatted())개").foregroundStyle(.secondary)
+                        Text("검사 기록 \(model.recordedCount.formatted())개").foregroundStyle(.secondary)
                     } else if model.totalCount > 0 {
                         Label("검사 완료 \(model.totalCount.formatted())개",systemImage:"checkmark.circle")
                             .foregroundStyle(.teal)
@@ -237,7 +237,8 @@ struct CleanupView: View {
 
     private func selectionBar(_ rows: [CleanupItem]) -> some View {
         let ready = rows.filter { CleanupPlan.eligible($0,review:model.reviews[$0.id]) }
-        let expired = rows.filter { model.isCandidate($0) && model.reviews[$0.id]?.permit == nil }
+        let expired = rows.filter { model.isCandidate($0) && model.reviews[$0.id]?.permit == nil &&
+            model.displayedReview($0)?.batchEligible != false && CleanupPlan.allows($0) }
         let filtered = group != nil || project != nil || !query.isEmpty || candidates
         return HStack(spacing:12) {
             Image(systemName:"sparkles").font(.title2).foregroundStyle(.teal)

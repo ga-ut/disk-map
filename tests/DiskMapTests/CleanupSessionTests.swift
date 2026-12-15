@@ -68,6 +68,9 @@ final class CleanupSessionTests: XCTestCase {
         model.check([target])
         try await waitUntil { inspector.waiting }
         XCTAssertNil(model.reviews[target.id])
+        XCTAssertEqual(model.recordedCount,1_200)
+        XCTAssertEqual(model.recheckTotal,1)
+        XCTAssertEqual(model.rechecked,0)
         XCTAssertEqual(items.filter(model.isCandidate).count,1_200)
         XCTAssertNil(model.displayedReview(target)?.permit)
         inspector.resume()
@@ -104,6 +107,43 @@ final class CleanupSessionTests: XCTestCase {
         XCTAssertEqual(items.filter(model.isCandidate).count,2)
         XCTAssertEqual(model.completedCount,3)
         XCTAssertTrue(model.previous.isEmpty)
+    }
+
+    func testGapRetainsCoverageAndOnlyRechecksAutomaticSuggestionsOnce() async throws {
+        let index = try fixture(count:100,compact:true), inspector = SessionInspector()
+        let model = CleanupModel(persist:false,capture:inspector.capture,inspect:{ item,store,probe,devices in
+            var review = try inspector.inspect(item,store,probe,devices)
+            review.batchEligible = item.id.hasSuffix("/repo5/.build")
+            return review
+        })
+        defer { model.detach(); inspector.resume() }
+        model.open(index,scope:index.root)
+        try await settled(model)
+        let items = try XCTUnwrap(model.catalog?.items)
+        inspector.pauseNext()
+        model.changed([],index:index,lost:true)
+        model.changed([index.root],index:index)
+        XCTAssertEqual(model.recordedCount,100)
+        XCTAssertEqual(model.completedCount,0)
+        XCTAssertEqual(model.previous.count,100)
+        XCTAssertTrue(model.previous.values.allSatisfy { $0.permit == nil })
+        try await waitUntil { inspector.waiting }
+        XCTAssertEqual(model.recheckTotal,1)
+        XCTAssertEqual(model.recordedCount,100)
+        XCTAssertEqual(items.filter(model.isCandidate).count,100)
+        inspector.resume()
+        try await settled(model)
+        XCTAssertEqual(model.completedCount,1)
+        XCTAssertEqual(model.previous.count,99)
+        XCTAssertEqual(model.recordedCount,100)
+        XCTAssertTrue(inspector.inspected.last?.hasSuffix("/repo5/.build") == true)
+        model.changed([],index:index,lost:true)
+        try await Task.sleep(nanoseconds:950_000_000)
+        XCTAssertEqual(model.recordedCount,100)
+        XCTAssertEqual(model.completedCount,0)
+        XCTAssertEqual(inspector.inspected.count,101)
+        XCTAssertEqual(inspector.captures,2)
+        XCTAssertEqual(model.catalogReads,1)
     }
 
     func testGuidedStartupRechecksFreshResultsOnceAfterLateMonitorEvent() async throws {

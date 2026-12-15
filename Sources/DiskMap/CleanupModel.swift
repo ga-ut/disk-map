@@ -36,6 +36,14 @@ final class CleanupModel: ObservableObject {
     @Published private(set) var paused = false
     var totalCount: Int { catalog?.items.count ?? 0 }
     var completedCount: Int { reviews.count }
+    // Revocation moves a record to previous. It doesn't undo an inspection.
+    var recordedCount: Int { min(totalCount,completedCount + previous.count) }
+    private(set) var recheckTotal = 0
+    private(set) var rechecked = 0
+    var progressText: String {
+        if recheckTotal > 0 { return "재확인 중  \(rechecked.formatted()) / \(recheckTotal.formatted())개" }
+        return "검사 중  \(recordedCount.formatted()) / \(totalCount.formatted())개"
+    }
     var remainingCount: Int { max(0,totalCount - completedCount) }
     private(set) var catalogReads = 0
 
@@ -239,6 +247,7 @@ final class CleanupModel: ObservableObject {
         if let job { job.cancel(); retiring = job }
         job = nil; active = [:]; pending = []; invalid = []
         publish(force:true)
+        recheckTotal = 0; rechecked = 0
         progress = nil
     }
 
@@ -307,6 +316,10 @@ final class CleanupModel: ObservableObject {
         let selected = catalog.items.filter { requested.contains($0.id) && active[$0.id] == nil }
         guard !selected.isEmpty else { return }
         let paths = selected.map(\.id)
+        if job != nil && recheckTotal > 0 {
+            let queued = Set(pending.map(\.id))
+            recheckTotal += paths.filter { !queued.contains($0) }.count
+        }
         changedRows.subtract(paths)
         if !restoredHistory { replayChanges.formUnion(paths) }
         discard(cache.invalidate(paths:paths,index:store).union(paths))
@@ -317,6 +330,8 @@ final class CleanupModel: ObservableObject {
 
     private func start() {
         guard job == nil, let store, !pending.isEmpty else { return }
+        recheckTotal = pending.allSatisfy { previous[$0.id] != nil || retried.contains($0.id) } ? pending.count : 0
+        rechecked = 0
         let previous = retiring
         retiring = nil
         let token = passID, inspect = self.inspect
@@ -390,7 +405,7 @@ final class CleanupModel: ObservableObject {
         restoredHistory = true
         defer {
             replayChanges = []
-            progress = "검사 중  \(completedCount) / \(totalCount)개"
+            progress = progressText
         }
         guard !saved.isEmpty else { return }
         for item in items {
@@ -413,8 +428,9 @@ final class CleanupModel: ObservableObject {
     }
 
     private func record(_ result: CleanupReview, item: CleanupItem, token: UUID) {
-        guard token == passID, let store, active.removeValue(forKey:item.id) != nil,
-              invalid.remove(item.id) == nil else { return }
+        guard token == passID, let store, active.removeValue(forKey:item.id) != nil else { return }
+        if recheckTotal > 0 { rechecked += 1 }
+        guard invalid.remove(item.id) == nil else { return }
         cache.store(result,for:item,index:store)
         if result.permit != nil { trackExpiry(item.id,index:store) }
         historyDirty = true
@@ -435,22 +451,24 @@ final class CleanupModel: ObservableObject {
             reviews.merge(buffered) { _,new in new }
             buffered.removeAll(keepingCapacity:true)
             lastPublication = now
-            progress = "검사 중  \(completedCount) / \(totalCount)개"
+            progress = progressText
         }
         save(force:force)
     }
 
-    private func save(force: Bool) {
+    private func save(force: Bool, entireIndex: Bool = false) {
         guard persist, restoredHistory, historyDirty, let store, let checkpoint else { return }
         let now = ProcessInfo.processInfo.systemUptime
         guard force || now - lastWrite >= 15 else { return }
         lastWrite = now; historyDirty = false
-        Self.writer.async { [cache,scope] in cache.save(index:store,since:checkpoint,scope:scope) }
+        let savedScope = entireIndex ? store.root : scope
+        Self.writer.async { [cache] in cache.save(index:store,since:checkpoint,scope:savedScope) }
     }
 
     private func finish(_ token: UUID, failed: Bool) {
         guard token == passID else { return }
         publish(force:true)
+        recheckTotal = 0; rechecked = 0
         active = [:]; invalid = []; job = nil; progress = nil
         if failed {
             issue = "열린 파일을 확인할 수 없습니다. 잠시 후 다시 검사하세요."
@@ -485,9 +503,12 @@ final class CleanupModel: ObservableObject {
         guard store?.url == index.url else { return }
         let coversScope = paths.contains { DiskIndex.contained(scope,in:$0) }
         // A new stream may deliver a covering event just after the first
-        // results arrive. Always revoke actions. Only during guided startup,
-        // retry a small fresh set once, never a restored disk-wide catalog.
+        // results arrive. Always revoke actions. Retry a small fresh set
+        // during guided startup, never a restored disk-wide catalog.
         var recover = Set<String>()
+        let interrupted: Set<String> = (coversScope || lost) ? changedRows.filter {
+            previous[$0] == nil && reviews[$0] == nil && buffered[$0] == nil
+        } : []
         if (coversScope || lost), visible, !paused, !refreshing,
            ProcessInfo.processInfo.systemUptime < startupRecoveryUntil {
             recover = Set(reviews.keys).subtracting(restored).union(buffered.keys)
@@ -495,8 +516,18 @@ final class CleanupModel: ObservableObject {
         }
         if coversScope { cancelRetry() }
         invalidate(paths,index:index,lost:lost,allowRetry:!coversScope)
-        if !recover.isEmpty, recover.count <= 64 {
-            changedRows.formUnion(recover)
+        if coversScope || lost, !paused, !refreshing, visible || job != nil {
+            if recover.count <= 64 { changedRows.formUnion(recover) }
+            changedRows.formUnion(interrupted.subtracting(retried))
+            // Rebuild actionable suggestions without rereading a whole disk.
+            // A display record may prioritize work, never authorize it.
+            for (id,review) in previous where review.batchEligible == true &&
+                review.assessment.risk == .candidate && !retried.contains(id) {
+                changedRows.insert(id)
+            }
+            for id in active.keys where previous[id] == nil && !retried.contains(id) {
+                changedRows.insert(id)
+            }
             scheduleRetry()
         }
     }
@@ -504,8 +535,8 @@ final class CleanupModel: ObservableObject {
     private func invalidate(_ paths: [String], index: DiskIndex, lost: Bool = false, allowRetry: Bool = false) {
         guard store?.url == index.url else { return }
         if lost {
-            // A real gap makes every action unsafe. Keep the rows visible
-            // and wait for an explicit resume instead of looping over a disk.
+            // A real gap makes every action unsafe. Keep display records
+            // separate from permits even when a new check is queued.
             cancelRetry()
             let hadCache = cache.count > 0 || !restoredHistory
             discard(Set(reviews.keys).union(buffered.keys))
@@ -515,7 +546,7 @@ final class CleanupModel: ObservableObject {
             // Future reviews start after this gap. Do not replay a known
             // gap indefinitely on every subsequent launch.
             if persist { checkpoint = CleanupHistory.checkpoint() }
-            if hadCache { historyDirty = true; save(force:true) }
+            if hadCache { historyDirty = true; save(force:true,entireIndex:true) }
             return
         } else {
             if !restoredHistory && persist {
