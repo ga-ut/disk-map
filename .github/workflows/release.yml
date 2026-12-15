@@ -11,6 +11,10 @@ on:
         default: v0.10.1
         required: true
         type: string
+      intel_host:
+        description: Use hosted Intel Macs for a manual arm64 build when Apple Silicon hosts are busy
+        default: false
+        type: boolean
       sign:
         description: Check Developer ID signing without submitting to Apple
         default: false
@@ -58,7 +62,7 @@ jobs:
     needs: policy
     permissions:
       contents: read
-    runs-on: macos-26
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.intel_host && 'macos-26-intel' || 'macos-26' }}
     timeout-minutes: 20
     env:
       FSQ_GUI_ONLY: '1'
@@ -74,6 +78,8 @@ jobs:
       - run: swift test
       - run: python3 -IB -m unittest discover -s tests -p 'test_release_*.py'
       - id: package
+        env:
+          FSQ_GUI_FORCE_ARM64: ${{ github.event_name == 'workflow_dispatch' && inputs.intel_host && '1' || '0' }}
         run: |
           export FSQ_GUI_OUTPUT="$RUNNER_TEMP/unsigned.zip"
           packaging/gui.sh
@@ -91,7 +97,7 @@ jobs:
     needs: [policy, build]
     permissions:
       contents: read
-    runs-on: macos-26
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.intel_host && 'macos-26-intel' || 'macos-26' }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -118,7 +124,7 @@ jobs:
     environment: macos-signing
     permissions:
       contents: read
-    runs-on: macos-26
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.intel_host && 'macos-26-intel' || 'macos-26' }}
     timeout-minutes: 10
     outputs:
       artifact: ${{ steps.upload.outputs.artifact-id }}
@@ -167,7 +173,7 @@ jobs:
     environment: macos-notarization
     permissions:
       contents: read
-    runs-on: macos-26
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.intel_host && 'macos-26-intel' || 'macos-26' }}
     timeout-minutes: 40
     env:
       TAG: ${{ needs.policy.outputs.tag }}

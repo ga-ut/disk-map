@@ -14,6 +14,8 @@ gh attestation verify "$file" --repo ga-ut/disk-map --signer-workflow ga-ut/disk
 ## 관리자가 새 버전을 배포할 때
 
 1. 아래 환경 설정을 마치고 [Release Gaut Disk Map](https://github.com/ga-ut/disk-map/actions/workflows/release.yml)의 **Run workflow**에서 `main`을 선택합니다. 기본 실행은 빌드와 ZIP 검증까지 진행합니다. `sign`을 선택하면 Developer ID 서명까지 확인합니다. `notarize`를 선택하면 실제 Apple 공증과 Gatekeeper 검사까지 수행합니다. 수동 실행은 태그와 릴리스를 만들지 않습니다. 인증서를 교체할 때마다 이 절차로 확인하세요.
+   Apple Silicon 실행기 배정이 지연되면 기존 작업이 중단됐는지 확인한 뒤 수동 실행에서 `intel_host`를 선택할 수 있습니다. GitHub 호스팅 Intel Mac에서 테스트를 실행하고 앱은 arm64로 교차 빌드합니다. 서명 전 검증, 인증서 보호, Apple 공증과 Gatekeeper 검사는 동일하게 유지됩니다. 태그로 시작하는 배포는 기존대로 Apple Silicon에서 진행합니다.
+
 2. `main`의 테스트와 변경 사항을 확인합니다. 버전은 현재 공개된 버전보다 높아야 합니다. 예를 들어 다음 명령으로 원격 `main`의 최신 커밋에 새 태그 하나를 올립니다.
 
 ```sh

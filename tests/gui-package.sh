@@ -19,13 +19,14 @@ for invalid in v01.2.3 v1.02.3 v1.2.03 1.2.3 v1.2 v1.2.3-rc.1 v10000.0.0 v999999
 done
 
 out="$tmp/Gaut-Disk-Map-1.2.3-macOS-test.zip"
-FSQ_RELEASE_TAG=v1.2.3 FSQ_GUI_OUTPUT="$out" packaging/gui.sh
+FSQ_GUI_FORCE_ARM64=1 FSQ_RELEASE_TAG=v1.2.3 FSQ_GUI_OUTPUT="$out" packaging/gui.sh
 [[ -f "$out" ]]
 mkdir "$tmp/extracted"
 ditto -x -k "$out" "$tmp/extracted"
 app="$tmp/extracted/Gaut Disk Map.app"
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" == 1.2.3 ]]
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Contents/Info.plist")" == 10203 ]]
+[[ "$(lipo -archs "$app/Contents/MacOS/GautDiskMap")" == arm64 ]]
 codesign --verify --strict "$app"
 
 echo "GUI package versioning checks passed"

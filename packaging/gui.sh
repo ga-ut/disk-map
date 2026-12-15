@@ -16,8 +16,16 @@ if (( ${#major} > 4 || ${#minor} > 2 || ${#patch} > 2 )) || \
 fi
 short_version="$major.$minor.$patch"
 build_version=$((major * 10000 + minor * 100 + patch))
-FSQ_GUI_ONLY=1 swift build -c release --product GautDiskMap
-bin="$(FSQ_GUI_ONLY=1 swift build -c release --show-bin-path)/GautDiskMap"
+build=(swift build -c release)
+if [[ "${FSQ_GUI_FORCE_ARM64:-0}" == 1 ]]; then
+    build+=(--arch arm64)
+fi
+FSQ_GUI_ONLY=1 "${build[@]}" --product GautDiskMap
+bin="$(FSQ_GUI_ONLY=1 "${build[@]}" --show-bin-path)/GautDiskMap"
+if [[ "${FSQ_GUI_FORCE_ARM64:-0}" == 1 && "$(lipo -archs "$bin")" != arm64 ]]; then
+    echo "expected an arm64 executable" >&2
+    exit 1
+fi
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 app="$stage/Gaut Disk Map.app"
