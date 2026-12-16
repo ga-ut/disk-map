@@ -213,15 +213,9 @@ struct ExplorerView: View {
             } message: { store in
                 Text("기존 지도는 그대로 열어 둡니다. 계속하려면 다음 폴더를 다시 스캔하세요.\n" + store.root)
             }
-        .alert("휴지통으로 이동할까요?", isPresented: Binding(
-            get: { explorer.trashRequest != nil }, set: { if !$0 { explorer.trashRequest = nil } }),
-            presenting: explorer.trashRequest) { request in
-                Button("취소", role: .cancel) {}
-                Button("휴지통으로 이동", role: .destructive) { explorer.confirmTrash(request) }
-            } message: { request in
-                Text(verbatim: request.entry.path + (request.entry.kind == kindDir
-                     ? "\n\n이 폴더와 그 안의 모든 항목을 이동합니다." : "\n\n선택한 원본 파일을 이동합니다."))
-            }
+        .sheet(item:$explorer.trashRequest) { request in
+            TrashReviewView(request:request,explorer:explorer)
+        }
         .alert("작업을 완료할 수 없습니다", isPresented: Binding(get: { explorer.failure != nil }, set: { if !$0 { explorer.failure = nil } })) {
             Button("확인") { explorer.failure = nil }
         } message: { Text(explorer.failure ?? "") }

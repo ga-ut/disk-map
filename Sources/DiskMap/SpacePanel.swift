@@ -1,5 +1,71 @@
 import SwiftUI
 
+/// The index reports allocated bytes. Only the last column measures a change
+/// in free space, and only after a move or deletion has finished.
+struct CleanupSpaceSummary: View {
+    let bytes: Int64
+    let estimate: ReclaimEstimate?
+    let permanent: Bool
+    var status: String?
+    var receipt: SpaceReceipt?
+
+    private var forecast: String {
+        if let status { return status }
+        guard let estimate else { return "추정 불가" }
+        return byteText(estimate.bytes)
+    }
+
+    var body: some View {
+        VStack(alignment:.leading,spacing:7) {
+            HStack(spacing:12) {
+                metric("파일 집계 용량",byteText(bytes))
+                    .help("색인에 기록된 파일 할당량의 합계입니다. 다른 파일과 공유하는 공간이 포함될 수 있습니다.")
+                Divider().frame(height:34)
+                metric(permanent ? "삭제 후 확보 예상" : "휴지통 비운 뒤 확보 예상",forecast)
+                    .help("선택한 항목을 완전히 삭제하면 회수할 수 있을 것으로 예상하는 공간입니다.")
+                Divider().frame(height:34)
+                if let receipt {
+                    metric("실제 여유 공간 변화",SpaceReceipt.deltaText(receipt.delta))
+                } else if permanent {
+                    metric("실제 여유 공간 변화","삭제 후 측정")
+                } else {
+                    metric("이동 직후 확보 예상",byteText(0))
+                }
+            }
+            if status == nil && estimate?.uncertain == true {
+                Label("공유 공간을 정확히 구분하기 어려워 실제 확보량과 다를 수 있습니다.",systemImage:"info.circle")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func metric(_ title: String, _ value: String) -> some View {
+        VStack(alignment:.leading,spacing:3) {
+            Text(title).font(.caption).foregroundStyle(.secondary)
+            Text(value).font(.title3.weight(.semibold)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.8)
+        }
+        .frame(maxWidth:.infinity,alignment:.leading)
+        .accessibilityElement(children:.combine)
+    }
+}
+
+struct CleanupSpaceReceipt: View {
+    let receipt: SpaceReceipt
+
+    var body: some View {
+        VStack(alignment:.leading,spacing:8) {
+            CleanupSpaceSummary(bytes:receipt.bytes,estimate:receipt.estimate,permanent:receipt.permanent,receipt:receipt)
+            if let before = receipt.before, let after = receipt.after {
+                Text("해당 볼륨 여유 공간  \(byteText(before.free)) → \(byteText(after.free))")
+                    .monospacedDigit()
+            }
+            Text((receipt.permanent ? "" : "휴지통은 비우지 않았습니다. ") +
+                 "실제 변화는 정리 전후의 차이로, APFS 스냅샷과 다른 앱의 작업에도 영향을 받습니다.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+        }
+    }
+}
+
 struct SpacePanel: View {
     @ObservedObject var monitor: SpaceMonitor
     let receipt: SpaceReceipt?
@@ -29,15 +95,11 @@ struct SpacePanel: View {
                             Spacer()
                             Text(receipt.time.formatted(date:.abbreviated,time:.shortened)).foregroundStyle(.secondary)
                         }
-                        Text("정리한 항목의 색인 용량  \(byteText(receipt.bytes))")
-                        if let a = receipt.before, let b = receipt.after {
-                            Text("해당 볼륨 여유 공간  \(byteText(a.free)) → \(byteText(b.free))  (\(SpaceReceipt.deltaText(receipt.delta)))")
-                            if let current {
-                                Text("지금 다시 측정한 차이  \(SpaceReceipt.deltaText(current.free - a.free))").fontWeight(.medium)
-                            }
+                        CleanupSpaceReceipt(receipt:receipt)
+                        if let before = receipt.before, let current {
+                            Text("정리 전부터 지금까지의 변화  \(SpaceReceipt.deltaText(current.free - before.free))")
+                                .fontWeight(.medium)
                         }
-                        Text((receipt.permanent ? "" : "휴지통을 비우기 전에는 공간이 그대로일 수 있습니다. ") + "측정값에는 다른 앱의 쓰기와 APFS 공유 블록의 영향도 포함됩니다.")
-                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
                     }.padding(6)
                 }
             }
@@ -65,6 +127,7 @@ struct SpacePanel: View {
             if !monitor.notice.isEmpty { Text(monitor.notice).font(.caption).foregroundStyle(.secondary) }
         }
         .onAppear { monitor.sample() }
+        .onChange(of:receipt?.id) { _ in current = nil }
         .onDisappear { count?.cancel() }
     }
 

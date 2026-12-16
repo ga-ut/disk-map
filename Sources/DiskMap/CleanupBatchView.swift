@@ -16,15 +16,15 @@ struct CleanupBatchView: View {
     var body: some View {
         VStack(spacing:0) {
             HStack(spacing:12) {
-                Image(systemName:"sparkles").font(.title2).foregroundStyle(.teal)
+                Image(systemName:"checklist").font(.title2).foregroundStyle(.teal)
                 VStack(alignment:.leading,spacing:4) {
-                    Text("자동 정리 검토").font(.title2.weight(.semibold))
+                    Text(batch.outcome == nil ? "일괄 정리 검토" : "일괄 정리 결과").font(.title2.weight(.semibold))
                     Text(verbatim:proposal.scope).font(.caption).foregroundStyle(.secondary)
                         .lineLimit(1).truncationMode(.middle).help(proposal.scope)
                 }
                 Spacer()
-                if proposal.filtered { Label("필터 적용됨",systemImage:"line.3.horizontal.decrease.circle").foregroundStyle(.secondary) }
-            }.padding(18)
+                if proposal.filtered { Label("현재 필터 범위만",systemImage:"line.3.horizontal.decrease.circle").foregroundStyle(.secondary) }
+            }.padding(.horizontal,18).padding(.vertical,14)
             Divider()
             if let outcome = batch.outcome {
                 result(outcome)
@@ -42,19 +42,18 @@ struct CleanupBatchView: View {
                 VStack(spacing:16) {
                     if batch.prepared == nil { ProgressView("빌드 도구의 생성 기록 확인 중…") }
                     else {
-                        Label("자동으로 선택할 항목이 없습니다.",systemImage:"shield")
+                        Label("일괄 정리할 항목이 없습니다.",systemImage:"shield")
                             .font(.headline)
-                        Text("생성 기록이나 재설치 정보를 확인하지 못한 폴더는 개별 검토에 남겨 두었습니다.")
+                        Text("상태가 바뀌었거나 생성 기록과 재설치 정보를 확인할 수 없는 폴더는 제외했습니다.")
                             .foregroundStyle(.secondary)
                     }
                     Button("돌아가기") { dismiss() }.keyboardShortcut(.cancelAction)
                 }.frame(maxWidth:.infinity,maxHeight:.infinity)
             }
-        }.frame(width:688,height:490)
+        }.frame(width:712,height:548)
         .interactiveDismissDisabled(batch.running)
         .task {
-            await batch.prepare(proposal,store:store)
-            if let permits = batch.prepared { select(permits,target:nil) }
+            await batch.prepare(proposal,store:store) { select($0,target:nil) }
         }
         .onChange(of:destination) { _ in understand = false }
         .onChange(of:selected) { _ in understand = false }
@@ -77,18 +76,26 @@ struct CleanupBatchView: View {
         let outside = proposal.plan.permits.count - rows.count
         let stale = chosen.filter { !model.stillApproved($0,in:store) }.count
         let permanent = destination == .erase
+        let status: String? = chosen.isEmpty ? "선택 없음" : stale > 0 ? "재확인 필요" : batch.estimating ? "계산 중…" : nil
+        let estimate = status == nil ? batch.estimate(for:selected) : nil
         return VStack(spacing:0) {
-            HStack(alignment:.firstTextBaseline,spacing:10) {
-                Text(byteText(bytes)).font(.title.weight(.semibold)).monospacedDigit()
-                Text("\(chosen.count.formatted())개 선택 · 색인 기준").foregroundStyle(.secondary)
+            CleanupSpaceSummary(bytes:bytes,estimate:estimate,permanent:permanent,status:status)
+                .padding(.horizontal,18).padding(.vertical,12)
+                .background(Color.teal.opacity(0.055))
+            Divider()
+            HStack(spacing:10) {
+                Text("\(rows.count.formatted())개 중 \(chosen.count.formatted())개 선택")
+                    .font(.headline).monospacedDigit()
                 Spacer()
-                Menu("큰 항목부터 선택") {
-                    Button("가능한 모두") { select(rows,target:nil) }
+                Button("전체 선택") { select(rows,target:nil) }
+                    .disabled(chosen.count == rows.count && stale == 0)
+                    .help("이 목록에서 현재 검사를 통과한 항목을 모두 선택합니다.")
+                Button("전체 해제") { selected.removeAll() }.disabled(chosen.isEmpty)
+                Menu("색인 용량순") {
                     ForEach([1,5,10,20,50],id:\.self) { gb in
-                        Button("\(gb)GB 목표") { select(rows,target:Int64(gb) * 1_000_000_000) }
+                        Button("파일 집계 \(gb) GB 목표") { select(rows,target:Int64(gb) * 1_000_000_000) }
                     }
-                }.fixedSize().help("큰 폴더부터 선택해 목표를 채웁니다. 해당 용량에 못 미치면 가능한 항목을 모두 선택합니다.")
-                Button("전체 해제") { selected.removeAll() }
+                }.fixedSize().help("색인 용량의 합이 목표에 도달할 때까지 큰 폴더부터 선택합니다. 실제 확보량과 다를 수 있습니다.")
             }.padding(.horizontal,18).padding(.vertical,10)
             Divider()
             List(rows,id:\.item.id) { permit in
@@ -120,8 +127,8 @@ struct CleanupBatchView: View {
                     }.pickerStyle(.segmented).frame(width:360)
                     Spacer()
                     if outside > 0 {
-                        Text("자동 선택 제외 \(outside)개").foregroundStyle(.secondary)
-                            .help("생성 기록이나 재설치 정보를 확인할 수 없는 항목을 제외했습니다.")
+                        Text("재확인 중 \(outside)개 제외").foregroundStyle(.secondary)
+                            .help("상태가 바뀌었거나 생성 기록과 재설치 정보를 확인할 수 없는 항목을 제외했습니다.")
                     }
                 }
                 Text("재빌드나 의존성 재설치가 필요할 수 있습니다. 직접 보관한 파일이 없는지 확인하세요.")
@@ -130,7 +137,7 @@ struct CleanupBatchView: View {
                     Toggle("선택한 폴더와 모든 하위 항목이 휴지통을 거치지 않고 영구 삭제됨을 이해했습니다.",isOn:$understand)
                         .toggleStyle(.checkbox).foregroundStyle(.red)
                 } else {
-                    Text("휴지통을 비운 후에 공간이 확보됩니다. 기존 휴지통은 건드리지 않습니다.").foregroundStyle(.secondary)
+                    Text("휴지통으로 옮겨도 바로 공간이 늘지는 않습니다. 앱은 휴지통을 비우지 않습니다.").foregroundStyle(.secondary)
                 }
                 HStack {
                     if let issue = batch.issue { Text(issue).foregroundStyle(.orange) }
@@ -140,7 +147,7 @@ struct CleanupBatchView: View {
                     Button("취소") { dismiss() }.keyboardShortcut(.cancelAction)
                     Button(permanent ? "영구 삭제…" : "휴지통으로 이동…") { confirm = true }
                         .buttonStyle(.borderedProminent).tint(permanent ? Color.red : .accentColor)
-                        .disabled(chosen.isEmpty || stale > 0 || explorer.busy || (permanent && !understand))
+                        .disabled(batch.estimating || chosen.isEmpty || stale > 0 || explorer.busy || (permanent && !understand))
                 }
             }.padding(16)
         }
@@ -151,8 +158,9 @@ struct CleanupBatchView: View {
                 Task { await batch.run(proposal,selected:paths,destination:mode,explorer:explorer,store:store) }
             }
         } message: {
-            Text("선택한 폴더와 그 안의 모든 항목 \(byteText(bytes))을 처리합니다. " +
-                 (permanent ? "휴지통에서 복원할 수 없습니다. " : "휴지통은 비우지 않습니다. ") +
+            Text("선택한 폴더와 하위 항목의 집계 용량은 \(byteText(bytes))입니다. " +
+                 (estimate.map { (permanent ? "삭제 후 " : "휴지통을 비운 뒤 ") + byteText($0.bytes) + " 확보 예상. " } ?? "") +
+                 (permanent ? "영구 삭제하면 복원할 수 없습니다. " : "휴지통은 비우지 않아 바로 확보되는 공간은 0 B입니다. ") +
                  "사용 중이거나 변경된 항목은 건너뜁니다.")
         }
     }
@@ -160,16 +168,10 @@ struct CleanupBatchView: View {
     private func result(_ outcome: CleanupOutcome) -> some View {
         let receipt = outcome.receipt
         return VStack(alignment:.leading,spacing:13) {
-            Label("\(outcome.destination.rawValue) \(outcome.completed.count)개 · \(byteText(receipt.bytes))",
+            Label("\(outcome.destination.rawValue) \(outcome.completed.count)개 완료",
                   systemImage:outcome.skipped.isEmpty && outcome.stopped == 0 ? "checkmark.circle.fill" : "exclamationmark.circle")
                 .font(.title2.weight(.semibold))
-            if let before = receipt.before, let after = receipt.after {
-                Text("여유 공간  \(byteText(before.free)) → \(byteText(after.free))  (\(SpaceReceipt.deltaText(receipt.delta)))")
-                    .monospacedDigit()
-            }
-            Text(receipt.permanent ? "APFS 공유 블록과 다른 앱의 쓰기로 실제 확보량이 달라질 수 있습니다." :
-                    "휴지통을 비우기 전까지 사용 가능한 공간이 그대로일 수 있습니다.")
-                .foregroundStyle(.secondary)
+            CleanupSpaceReceipt(receipt:receipt)
             if let warning = outcome.indexWarning { Text(warning).foregroundStyle(.orange) }
             Text("건너뜀 또는 실패 \(outcome.skipped.count)개 · 미처리 \(outcome.stopped)개").font(.headline)
             List {

@@ -111,6 +111,8 @@ final class CleanupBatchTests: XCTestCase {
         XCTAssertEqual(result.skipped.map(\.path),[changed.id])
         XCTAssertEqual(result.stopped,0)
         XCTAssertEqual(result.receipt.bytes,first.bytes + last.bytes)
+        XCTAssertEqual(result.receipt.estimate?.bytes,first.bytes + last.bytes)
+        XCTAssertFalse(result.receipt.permanent)
         XCTAssertEqual(f.explorer.lastMove?.id,result.receipt.id)
         XCTAssertNil(result.indexWarning)
         XCTAssertNil(f.batch.issue)
@@ -170,6 +172,25 @@ final class CleanupBatchTests: XCTestCase {
         }
         let page = try f.store.page(f.store.root)
         try await waitFor { f.explorer.snapshot?.total == page.total }
+    }
+
+    func testPermanentBatchReportsExactlyTheFoldersRemoved() async throws {
+        let f = try await fixture()
+        defer { f.close() }
+        let approved = try XCTUnwrap(f.batch.prepared)
+        let selection = Set(approved.map(\.item.id))
+        let forecast = try XCTUnwrap(f.batch.estimate(for:selection))
+        XCTAssertEqual(forecast.bytes,approved.reduce(0) { $0 + $1.item.bytes })
+        await f.batch.run(f.proposal,selected:selection,destination:.erase,explorer:f.explorer,store:f.store)
+        let result = try XCTUnwrap(f.batch.outcome)
+        XCTAssertTrue(result.receipt.permanent)
+        XCTAssertEqual(result.receipt.estimate,forecast)
+        XCTAssertNotNil(result.receipt.delta)
+        XCTAssertEqual(result.completed.count,4)
+        XCTAssertTrue(result.skipped.isEmpty)
+        for item in f.items {
+            XCTAssertEqual(FileManager.default.fileExists(atPath:item.id),!selection.contains(item.id))
+        }
     }
 
     func testUnpreparedSelectionIsRejectedBeforeAnyMove() async throws {

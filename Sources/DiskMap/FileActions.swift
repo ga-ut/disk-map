@@ -77,7 +77,7 @@ extension Explorer {
         } catch { failure = error.localizedDescription }
     }
 
-    func confirmTrash(_ request: TrashRequest, move: (@Sendable (URL) throws -> Void)? = nil) {
+    func confirmTrash(_ request: TrashRequest, estimate: ReclaimEstimate? = nil, move: (@Sendable (URL) throws -> Void)? = nil) {
         guard index?.url == request.store.url, scanning == nil, !movingToTrash else { return }
         movingToTrash = true
         Task {
@@ -87,7 +87,7 @@ extension Explorer {
                     let before = DiskSpace.sample(folder)
                     if let move { try request.perform(move:move) }
                     else { try request.perform() }
-                    return SpaceReceipt(folder:folder, bytes:request.entry.bytes, before:before, after:DiskSpace.sample(folder))
+                    return SpaceReceipt(folder:folder, bytes:request.entry.bytes, before:before, after:DiskSpace.sample(folder), estimate:estimate)
                 }.value
                 lastMove = receipt
                 if let item = request.reviewedItem {

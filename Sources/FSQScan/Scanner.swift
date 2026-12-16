@@ -101,7 +101,8 @@ package struct ScanProgress {
 package func scan(_ roots: [String], threads: Int = 8, keepEntries: Bool = true, excluding directory: String? = nil,
           skippingDirectories: Set<String> = [], blockedDirectories: [String:Int32] = [:], entryLimit: Int? = nil, onProgress: ((Int) -> Void)? = nil,
           onScanProgress: ((ScanProgress) -> Void)? = nil,
-          readLinkCounts: Bool = false, readIdentities: Bool = false, isCancelled: (() -> Bool)? = nil,
+          readLinkCounts: Bool = false, readIdentities: Bool = false,
+          allocationDevice: dev_t? = nil, onAllocation: ((Allocation) -> Void)? = nil, isCancelled: (() -> Bool)? = nil,
           onFiles: ((_ dirPath: String, _ files: ArraySlice<Entry>) -> Void)? = nil) -> ScanResult {
     var excluded = Dictionary(grouping: skippingDirectories, by: parentDir).mapValues { Set($0.map(baseName)) }
     if let directory { excluded[parentDir(directory), default: []].insert(baseName(directory)) }
@@ -167,8 +168,10 @@ package func scan(_ roots: [String], threads: Int = 8, keepEntries: Bool = true,
             | attrgroup_t(ATTR_CMN_OBJTYPE) | attrgroup_t(ATTR_CMN_MODTIME)
         al.fileattr = attrgroup_t(ATTR_FILE_TOTALSIZE) | attrgroup_t(ATTR_FILE_ALLOCSIZE)
 
-        if readIdentities { al.commonattr |= attrgroup_t(ATTR_CMN_DEVID) | attrgroup_t(ATTR_CMN_FILEID) }
-        if readLinkCounts { al.fileattr |= attrgroup_t(ATTR_FILE_LINKCOUNT) }
+        if onAllocation != nil { al.forkattr = Allocation.mask }
+        let options = onAllocation == nil ? UInt64(0) : UInt64(FSOPT_ATTR_CMN_EXTENDED)
+        if readIdentities || onAllocation != nil { al.commonattr |= attrgroup_t(ATTR_CMN_DEVID) | attrgroup_t(ATTR_CMN_FILEID) }
+        if readLinkCounts || onAllocation != nil { al.fileattr |= attrgroup_t(ATTR_FILE_LINKCOUNT) }
 
         while true {
             cond.lock()
@@ -192,7 +195,7 @@ package func scan(_ roots: [String], threads: Int = 8, keepEntries: Bool = true,
                 foundIssues.append(ScanIssue(path: dpath, code: code)); failedDirectories.insert(dpath)
             } else {
                 while isCancelled?() != true {
-                    let n = getattrlistbulk(fd, &al, buf, bufSize, 0)
+                    let n = getattrlistbulk(fd, &al, buf, bufSize, options)
                     if n <= 0 {
                         if n < 0 { let code = errno; foundIssues.append(ScanIssue(path: dpath, code: code)); failedDirectories.insert(dpath) }
                         break
@@ -272,6 +275,21 @@ package func scan(_ roots: [String], threads: Int = 8, keepEntries: Bool = true,
                         p += len
                         if skipNames?.contains(name) == true { continue }
                         let kind = type == 2 ? kindDir : type == 5 ? kindLink : kindFile  // VDIR=2, VLNK=5
+                        if let onAllocation {
+                            guard common & attrgroup_t(ATTR_CMN_OBJTYPE | ATTR_CMN_DEVID) == attrgroup_t(ATTR_CMN_OBJTYPE | ATTR_CMN_DEVID),
+                                  allocationDevice == nil || allocationDevice == device else {
+                                foundIssues.append(ScanIssue(path:joinPath(dpath,name), code:EXDEV)); continue
+                            }
+                            if type == 1 { // VREG. A symlink never contributes its target.
+                                let required = attrgroup_t(ATTR_FILE_LINKCOUNT | ATTR_FILE_ALLOCSIZE)
+                                guard file & required == required,
+                                      let record = Allocation(device:device, inode:inode, links:links, allocated:alloc,
+                                                              fields:ret.forkattr, from:f, end:namePointer) else {
+                                    foundIssues.append(ScanIssue(path:joinPath(dpath,name), code:EIO)); continue
+                                }
+                                onAllocation(record)
+                            }
+                        }
                         batch.append(Entry(dir: id, child: -1, name: name, kind: kind, size: size, alloc: alloc, mtime: mtime, hasHardLinks: links > 1, device: device, inode: inode))
                     }
                     if let entryLimit, batch.count > entryLimit {
@@ -364,12 +382,18 @@ package func scan(_ roots: [String], threads: Int = 8, keepEntries: Bool = true,
     }
 
     // Dedicated threads (not GCD): workers block on the condition, and GCD would not replace them.
-    for _ in 0 ..< nthreads {
-        let t = Thread(block: worker)
-        t.stackSize = 1 << 20
-        t.start()
+    // A single preview worker stays on the calling background task so that
+    // cancellation is visible even in the middle of a large candidate.
+    if nthreads == 1 && onAllocation != nil {
+        worker()
+    } else {
+        for _ in 0 ..< nthreads {
+            let t = Thread(block: worker)
+            t.stackSize = 1 << 20
+            t.start()
+        }
+        for _ in 0 ..< nthreads { finished.wait() }
     }
-    for _ in 0 ..< nthreads { finished.wait() }
     if let onScanProgress {
         cond.lock()
         let entries = discoveredEntries, directories = processedDirectories

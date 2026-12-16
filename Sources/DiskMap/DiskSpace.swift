@@ -15,6 +15,17 @@ struct DiskSpace: Equatable {
         return Self(total: Int64(fs.f_blocks) * block, free: Int64(fs.f_bavail) * block)
     }
 
+    static func settled(_ path: String) async -> Self? {
+        try? await Task.sleep(nanoseconds:650_000_000)
+        var samples = [Self]()
+        for i in 0..<5 {
+            if i > 0 { try? await Task.sleep(nanoseconds:50_000_000) }
+            guard let reading = sample(path) else { return nil }
+            samples.append(reading)
+        }
+        return samples.sorted { $0.free < $1.free }[2]
+    }
+
     // Trash access may require separate macOS permission. Never treat a denial as 0.
     static func trashSize(at directory: URL) throws -> Int64 {
         let root = directory.path
@@ -42,6 +53,7 @@ struct SpaceReceipt: Identifiable {
     let before: DiskSpace?
     let after: DiskSpace?
     var permanent = false
+    var estimate: ReclaimEstimate?
     let time = Date()
     var delta: Int64? {
         guard let before, let after else { return nil }

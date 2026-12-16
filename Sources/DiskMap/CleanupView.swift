@@ -154,13 +154,9 @@ struct CleanupView: View {
         .sheet(isPresented:$readIssues) { ReadIssueView(store:store, data:data, explorer:explorer) }
         .onChange(of:explorer.snapshot?.path) { next in if next != data.path { dismiss() } }
         .onChange(of:explorer.index?.url) { if $0 != store.url { dismiss() } }
-        .alert("검토한 폴더를 휴지통으로 이동할까요?",isPresented:Binding(
-            get:{ pending != nil },set:{ if !$0 { pending = nil } }),presenting:pending) { request in
-                Button("취소",role:.cancel) {}
-                Button("휴지통으로 이동",role:.destructive) { explorer.confirmTrash(request) }
-            } message: { request in
-                Text(verbatim:request.entry.path + "\n\n하위 항목을 포함합니다. 사용 여부와 변경 사항을 다시 검사한 뒤 이동합니다. 휴지통은 비우지 않습니다.")
-            }
+        .sheet(item:$pending) { request in
+            TrashReviewView(request:request,explorer:explorer)
+        }
     }
 
     private func summary(_ catalog: CleanupCatalog) -> some View {
@@ -170,8 +166,8 @@ struct CleanupView: View {
             Divider().frame(height:34)
             stat("분류한 항목 \(catalog.items.count.formatted())개",byteText(catalog.items.reduce(0){ $0 + $1.bytes }))
             Divider().frame(height:34)
-            stat("정리 후보 \(eligible.count.formatted())개",byteText(eligible.reduce(0){ $0 + $1.bytes }))
-                .help("이전 후보를 포함한 마지막 검사 결과입니다. 실제 늘어나는 여유 공간과 다를 수 있습니다.")
+            stat("정리 후보 \(eligible.count.formatted())개 · 파일 집계",byteText(eligible.reduce(0){ $0 + $1.bytes }))
+                .help("이전 후보를 포함한 전체 후보의 색인 용량입니다. 일괄 정리 검토에서 선택한 항목의 확보 예상량을 확인하세요.")
             Spacer()
             TextField(tab == 0 ? "경로 검색" : "프로젝트 검색",text:$query)
                 .textFieldStyle(.roundedBorder).frame(width:155)
@@ -236,26 +232,33 @@ struct CleanupView: View {
     }
 
     private func selectionBar(_ rows: [CleanupItem]) -> some View {
-        let ready = rows.filter { CleanupPlan.eligible($0,review:model.reviews[$0.id]) }
-        let expired = rows.filter { model.isCandidate($0) && model.reviews[$0.id]?.permit == nil &&
+        let candidatesInScope = rows.filter(model.isCandidate)
+        let ready = candidatesInScope.filter { CleanupPlan.eligible($0,review:model.reviews[$0.id]) }
+        let expired = candidatesInScope.filter { model.reviews[$0.id]?.permit == nil &&
             model.displayedReview($0)?.batchEligible != false && CleanupPlan.allows($0) }
+        let manual = candidatesInScope.count - ready.count - expired.count
         let filtered = group != nil || project != nil || !query.isEmpty || candidates
         return HStack(spacing:12) {
-            Image(systemName:"sparkles").font(.title2).foregroundStyle(.teal)
+            Image(systemName:"checklist").font(.title2).foregroundStyle(.teal)
             VStack(alignment:.leading,spacing:3) {
                 if !ready.isEmpty {
-                    Text("자동 정리 대상 \(ready.count.formatted())개 · 최대 \(byteText(ready.reduce(0) { $0 + $1.bytes }))")
+                    Text("\(filtered ? "필터 내" : "현재") 후보 \(candidatesInScope.count.formatted())개 중 \(ready.count.formatted())개 일괄 정리 가능")
                         .font(.headline).monospacedDigit()
-                    Text(filtered ? "필터에 맞는 항목만 검토합니다." : "큰 항목부터 선택합니다. 검토 후 직접 승인하세요.")
+                    if manual > 0 || !expired.isEmpty {
+                        Text("개별 검토 \(manual.formatted())개 · 재검사 필요 \(expired.count.formatted())개 제외")
+                            .help("생성 기록이나 재설치를 확인할 수 없거나 별도 검토할 설정과 데이터가 있는 폴더는 개별 검토에 남습니다.")
+                    } else {
+                        Text("선택한 항목의 확보 예상량을 확인한 뒤 처리하세요.")
+                    }
                 } else if model.progress != nil {
                     Text("재생성 가능한 폴더를 검사하고 있습니다.").font(.headline)
                     Text("창을 닫아도 앱을 실행하는 동안 검사가 이어집니다.")
                 } else if !expired.isEmpty {
                     Text("이전 후보 \(expired.count)개").font(.headline)
-                    Text("다시 검사한 뒤 자동 정리에 포함할 수 있습니다.")
+                    Text("다시 검사한 뒤 일괄 정리에 포함할 수 있습니다.")
                 } else {
-                    Text("이 범위에서 자동으로 선택할 폴더가 없습니다.").font(.headline)
-                    Text("사용 중이거나 용도가 불확실한 항목은 개별 검토에 남습니다.")
+                    Text("이 범위에서 일괄 정리할 폴더가 없습니다.").font(.headline)
+                    Text("재생성 여부가 불확실하거나 별도 확인할 데이터가 있는 후보는 개별 검토하세요.")
                 }
             }.font(.caption).lineLimit(2)
             Spacer(minLength:0)
@@ -263,13 +266,14 @@ struct CleanupView: View {
                 Button("이전 후보 재검사") { model.check(expired) }.disabled(working)
             }
             if !ready.isEmpty {
-                Button("자동 정리 검토…") {
+                Button("일괄 정리 검토…") {
                     model.expire()
                     let plan = CleanupPlan(items:rows,reviews:model.reviews)
                     if !plan.permits.isEmpty {
                         proposal = CleanupProposal(plan:plan,scope:data.path,filtered:filtered)
                     }
                 }.buttonStyle(.borderedProminent).disabled(working)
+                    .help("현재 목록에서 일괄 정리가 가능한 후보를 모두 선택합니다. 검토 후 휴지통 이동 또는 영구 삭제를 승인하세요.")
             }
         }.padding(.horizontal,14).padding(.vertical,10).background(Color.teal.opacity(0.055))
     }
@@ -293,6 +297,7 @@ struct CleanupView: View {
     private func itemRow(_ item: CleanupItem) -> some View {
         let review = model.displayedReview(item)
         let stale = model.previous[item.id] != nil || (review?.assessment.risk == .candidate && review?.permit == nil)
+        let manual = !stale && review?.assessment.risk == .candidate && !CleanupPlan.eligible(item,review:review)
         let expanded = selected == item.id
         return VStack(alignment:.leading,spacing:6) {
             HStack(spacing:10) {
@@ -314,6 +319,9 @@ struct CleanupView: View {
                     Text(model.isCandidate(item) ? "이전 후보" : "재확인 필요")
                         .font(.caption.weight(.medium)).foregroundStyle(.orange)
                         .help("이전 검사 결과입니다. 이 항목만 다시 검사할 수 있습니다.")
+                } else if manual {
+                    Text("개별 검토").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                        .help("정리 후보이지만 일괄 정리에서 제외됩니다. 펼쳐서 내용을 확인하세요.")
                 } else if let status = review?.assessment {
                     Text(status.risk.title).font(.caption.weight(.medium)).foregroundStyle(status.risk.color)
                         .help(status.reason)
@@ -332,6 +340,10 @@ struct CleanupView: View {
                         Text(model.previous[item.id] != nil ? "최신 상태를 확인하려면 이 항목을 다시 검사하세요." :
                             "검사 확인 후 10분이 지났습니다. 휴지통으로 옮기려면 이 항목을 다시 검사하세요.").foregroundStyle(.orange)
                     } else if let review { Text(review.assessment.reason).foregroundStyle(review.assessment.risk.color) }
+                    if manual {
+                        Text("정리 후보이지만 재생성 기록이 불충분하거나 별도 확인할 설정과 데이터가 있을 수 있어 일괄 정리에서 제외했습니다.")
+                            .foregroundStyle(.secondary)
+                    }
                     if !stale && model.restored.contains(item.id) {
                         Label("최근 검사 결과 · 이동 직전에 다시 확인합니다.",systemImage:"clock.arrow.circlepath")
                             .font(.caption).foregroundStyle(.secondary)

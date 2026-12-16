@@ -43,9 +43,16 @@ final class CleanupBatch: ObservableObject {
     @Published private(set) var running = false
     @Published private(set) var outcome: CleanupOutcome?
     @Published private(set) var issue: String?
+    @Published private(set) var estimating = false
+    private var inventory: ReclaimInventory?
     private var proposalID: UUID?
 
-    func prepare(_ proposal: CleanupProposal, store: DiskIndex) async {
+    func estimate(for paths: Set<String>) -> ReclaimEstimate? {
+        inventory?.estimate(for:paths)
+    }
+
+    func prepare(_ proposal: CleanupProposal, store: DiskIndex,
+                 onPrepared: (([CleanupPermit]) -> Void)? = nil) async {
         guard prepared == nil else { return }
         let work = Task.detached(priority:.userInitiated) {
             proposal.plan.permits.filter { permit in
@@ -55,7 +62,14 @@ final class CleanupBatch: ObservableObject {
             }
         }
         let results = await withTaskCancellationHandler(operation:{ await work.value },onCancel:{ work.cancel() })
-        if !Task.isCancelled { prepared = results; proposalID = proposal.id }
+        guard !Task.isCancelled else { return }
+        prepared = results
+        proposalID = proposal.id
+        guard !results.isEmpty else { return }
+        estimating = true
+        onPrepared?(results)
+        inventory = await ReclaimInventory.preview(results.map(\.item.id))
+        estimating = false
     }
 
     func stop() { if running { stopping = true } }
@@ -65,7 +79,7 @@ final class CleanupBatch: ObservableObject {
     func run(_ proposal: CleanupProposal, selected: Set<String>, destination: CleanupDestination,
              explorer: Explorer, store: DiskIndex,
              perform: (@Sendable (URL) throws -> Void)? = nil) async {
-        guard !running, outcome == nil, let prepared, proposalID == proposal.id, !selected.isEmpty else { return }
+        guard !running, !estimating, outcome == nil, let prepared, proposalID == proposal.id, !selected.isEmpty else { return }
         let approved = prepared.filter { selected.contains($0.item.id) }
         guard approved.count == selected.count, !explorer.busy, explorer.showingCleanup,
               explorer.index?.url == store.url, explorer.snapshot?.path == proposal.scope else {
@@ -76,7 +90,10 @@ final class CleanupBatch: ObservableObject {
         running = true
         explorer.movingToTrash = true
         defer { explorer.movingToTrash = false; running = false }
-        let before = DiskSpace.sample(proposal.scope)
+        // Measure on the target volume, even when the map began at /.
+        let meter = approved.first.map { parentDir($0.item.id) } ?? proposal.scope
+        let oneVolume = Set(approved.map(\.item.entry.device)).count == 1
+        let before = oneVolume ? DiskSpace.sample(meter) : nil
         var moved = [CleanupItem](), skipped = [(path:String,reason:String)]()
         var bytes: Int64 = 0
         for permit in approved {
@@ -105,6 +122,12 @@ final class CleanupBatch: ObservableObject {
 
         // A stop only cancels remaining moves. Always account for earlier
         // successes and release the writer before reloading the current page.
+        // Sample before our own SQLite updates can consume space. Give APFS
+        // a short window to account for deferred frees on permanent deletion.
+        let after: DiskSpace?
+        if moved.isEmpty || before == nil { after = nil }
+        else if destination == .erase { after = await DiskSpace.settled(meter) }
+        else { after = DiskSpace.sample(meter) }
         var warning: String?
         if !moved.isEmpty {
             indexing = true
@@ -116,8 +139,8 @@ final class CleanupBatch: ObservableObject {
                 warning = "정리는 완료했지만 색인에 반영하지 못했습니다. 해당 상위 폴더를 갱신하세요."
             }
         }
-        let receipt = SpaceReceipt(folder:proposal.scope,bytes:bytes,before:before,
-                                   after:DiskSpace.sample(proposal.scope),permanent:destination == .erase)
+        let receipt = SpaceReceipt(folder:meter,bytes:bytes,before:before,after:after,
+                                   permanent:destination == .erase,estimate:estimate(for:Set(moved.map(\.id))))
         model.finishBatch(moved,skipped:skipped.map(\.path),index:store,indexFailed:warning != nil)
         if !moved.isEmpty {
             explorer.lastMove = receipt
