@@ -126,7 +126,11 @@ struct CleanupProbe {
                 return .init(risk: .unknown, reason: "Git 저장소 경계를 확인할 수 없습니다.")
             }
         }
-        guard live.st_uid == getuid(), access(path, R_OK | X_OK) == 0 else { return blocked }
+        guard live.st_uid == getuid() else { return blocked }
+        guard let allowed = CleanupAccess.shared.read(path, { access(path, R_OK | X_OK) == 0 }) else {
+            return .init(risk:.unknown, reason:"폴더 접근 확인이 지연되어 정리에서 제외했습니다. macOS 접근 요청을 확인한 뒤 다시 검사하세요.")
+        }
+        guard allowed else { return blocked }
         if isOpen(project ?? path) || roots.contains(where: isOpen) {
             return .init(risk: .busy, reason: "현재 사용자의 프로세스가 이 프로젝트의 파일이나 폴더를 열고 있습니다.")
         }

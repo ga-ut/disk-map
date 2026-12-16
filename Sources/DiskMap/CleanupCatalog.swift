@@ -233,6 +233,11 @@ struct CleanupCatalog {
     static func repositoryKey(_ path: String, linked: Bool) -> String {
         let marker = joinPath(path, ".git")
         guard linked else { return marker }
+        // An unresolved marker cannot be used to reuse a worktree's approval.
+        return CleanupAccess.shared.read(path) { readRepositoryKey(path,marker:marker) } ?? marker
+    }
+
+    private static func readRepositoryKey(_ path: String, marker: String) -> String {
         let fd = open(marker, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
         guard fd >= 0 else { return marker }
         defer { close(fd) }
