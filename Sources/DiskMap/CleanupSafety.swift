@@ -96,7 +96,7 @@ struct CleanupProbe {
         guard path.hasPrefix("/"), !path.contains("\0"), !path.contains("\\"),
               path.rangeOfCharacter(from: .controlCharacters) == nil,
               parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }),
-              ["node_modules", ".build", "build", "target", ".next", ".gradle", "DerivedData"].contains(baseName(path)),
+              ["node_modules", ".build", "build", "target", ".next", ".gradle", "DerivedData"].contains(baseName(path)) || BuildOutput(path) != nil,
               path.hasPrefix(home + "/") || path.hasPrefix(temp + "/") || path.hasPrefix("/private/tmp/"),
               !parts.contains(where: { [".git", ".trash", ".ssh", ".gnupg", ".aws"].contains($0.lowercased()) ||
                   $0.lowercased().hasSuffix(".app") }),

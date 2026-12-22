@@ -53,17 +53,18 @@ struct CleanupBatchView: View {
         }.frame(width:712,height:548)
         .interactiveDismissDisabled(batch.running)
         .task {
-            await batch.prepare(proposal,store:store) { select($0,target:nil) }
+            await batch.prepare(proposal,store:store) { select($0,target:nil,days:3) }
         }
         .onChange(of:destination) { _ in understand = false }
         .onChange(of:selected) { _ in understand = false }
     }
 
-    private func select(_ permits: [CleanupPermit], target: Int64?) {
+    private func select(_ permits: [CleanupPermit], target: Int64?, days: Int = 1) {
         var paths = Set<String>(), total: Int64 = 0
         for permit in permits {
             if let target, total >= target { break }
-            guard model.stillApproved(permit,in:store) else { continue }
+            guard model.stillApproved(permit,in:store),
+                  CleanupPlan.unchanged(model.reviews[permit.item.id],days:days) else { continue }
             paths.insert(permit.item.id)
             total += permit.item.bytes
         }
@@ -91,6 +92,13 @@ struct CleanupBatchView: View {
                     .disabled(chosen.count == rows.count && stale == 0)
                     .help("이 목록에서 현재 검사를 통과한 항목을 모두 선택합니다.")
                 Button("전체 해제") { selected.removeAll() }.disabled(chosen.isEmpty)
+                Menu("오래된 항목") {
+                    ForEach([3,7,14,30],id:\.self) { days in
+                        Button("\(days)일 이상 변경 없는 항목만 선택") {
+                            select(rows,target:nil,days:days)
+                        }
+                    }
+                }.fixedSize().help("하위 파일과 폴더를 포함해 마지막 변경이 오래된 항목으로 선택을 바꿉니다.")
                 Menu("색인 용량순") {
                     ForEach([1,5,10,20,50],id:\.self) { gb in
                         Button("파일 집계 \(gb) GB 목표") { select(rows,target:Int64(gb) * 1_000_000_000) }
@@ -114,6 +122,10 @@ struct CleanupBatchView: View {
                     }.toggleStyle(.checkbox).disabled(!ready && !selected.contains(item.id))
                     Spacer()
                     if !ready { Text("재확인 필요").foregroundStyle(.orange) }
+                    else if let modified = model.reviews[item.id]?.modified {
+                        Text(modified,style:.relative).font(.caption).foregroundStyle(.secondary)
+                            .help("마지막 변경 " + modified.formatted())
+                    }
                     Text(byteText(item.bytes)).monospacedDigit()
                     Button { explorer.reveal(item.id) } label: { Image(systemName:"folder") }
                         .buttonStyle(.borderless).accessibilityLabel("Finder에서 보기")
@@ -131,7 +143,7 @@ struct CleanupBatchView: View {
                             .help("상태가 바뀌었거나 생성 기록과 재설치 정보를 확인할 수 없는 항목을 제외했습니다.")
                     }
                 }
-                Text("재빌드나 의존성 재설치가 필요할 수 있습니다. 직접 보관한 파일이 없는지 확인하세요.")
+                Text("처음에는 3일 이상 변경 없는 항목만 선택합니다. 정리 후 재빌드나 의존성 재설치가 필요할 수 있습니다.")
                     .font(.callout)
                 if permanent {
                     Toggle("선택한 폴더와 모든 하위 항목이 휴지통을 거치지 않고 영구 삭제됨을 이해했습니다.",isOn:$understand)

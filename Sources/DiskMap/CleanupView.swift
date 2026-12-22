@@ -273,7 +273,7 @@ struct CleanupView: View {
                         proposal = CleanupProposal(plan:plan,scope:data.path,filtered:filtered)
                     }
                 }.buttonStyle(.borderedProminent).disabled(working)
-                    .help("현재 목록에서 일괄 정리가 가능한 후보를 모두 선택합니다. 검토 후 휴지통 이동 또는 영구 삭제를 승인하세요.")
+                    .help("처음에는 3일 이상 변경 없는 후보만 선택합니다. 검토 후 휴지통 이동 또는 영구 삭제를 승인하세요.")
             }
         }.padding(.horizontal,14).padding(.vertical,10).background(Color.teal.opacity(0.055))
     }
@@ -347,6 +347,11 @@ struct CleanupView: View {
                     if !stale && model.restored.contains(item.id) {
                         Label("최근 검사 결과 · 이동 직전에 다시 확인합니다.",systemImage:"clock.arrow.circlepath")
                             .font(.caption).foregroundStyle(.secondary)
+                    }
+                    if let output = BuildOutput(item.id) {
+                        Text(output == .xcode ? "Xcode 중간 파일만 정리합니다. Products 폴더는 유지합니다." :
+                            "Swift 빌드 결과만 정리합니다. 의존성 저장소와 체크아웃은 유지합니다.")
+                            .foregroundStyle(.secondary)
                     }
                     Text(item.category.impact).foregroundStyle(.secondary)
                     HStack {

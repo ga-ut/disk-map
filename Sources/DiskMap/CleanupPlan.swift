@@ -11,6 +11,7 @@ struct CleanupPlan {
     static func allows(_ item: CleanupItem) -> Bool {
         switch item.category {
         case .swift, .packages, .web, .rust: break
+        case .build where BuildOutput(item.id) == .xcode: break
         default: return false
         }
         let path = item.id
@@ -31,10 +32,15 @@ struct CleanupPlan {
         return CleanupCatalog.category(path,folder:true,bytes:item.bytes) == item.category
     }
 
+    static func unchanged(_ review: CleanupReview?, days: Int) -> Bool {
+        guard days >= 1, let review, let modified = review.modified else { return false }
+        return review.inspectedAt.timeIntervalSince(modified) >= Double(days) * 86_400
+    }
+
     static func eligible(_ item: CleanupItem, review: CleanupReview?) -> Bool {
         guard let review, review.assessment.risk == .candidate, review.batchEligible != false, let permit = review.permit,
               permit.signature.count == 32, let modified = review.modified,
-              modified.timeIntervalSince1970 > 0, review.inspectedAt.timeIntervalSince(modified) >= 86_400,
+              modified.timeIntervalSince1970 > 0, unchanged(review,days:1),
               permit.item.entry.name == item.entry.name, CleanupReviewCache.matches(item,permit.item)
         else { return false }
         return allows(item)

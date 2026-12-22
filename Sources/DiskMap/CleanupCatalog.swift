@@ -213,6 +213,7 @@ struct CleanupCatalog {
             if name.hasPrefix("ms-playwright") { return .browser }
             if bytes >= 100_000_000, !name.hasPrefix("com.ga-ut.fsq"), name != "Google" { return .cache }
         }
+        if let output = BuildOutput(path) { return output.category }
         switch name {
         case "node_modules": return .packages
         case "target": return .rust
@@ -310,6 +311,7 @@ struct CleanupCatalog {
                 SELECT parent,name,kind,bytes,files,dev,ino FROM \(source)
                 WHERE (kind=?1 AND bytes>0 AND
                     (name IN ('node_modules','.build','build','target','.next','DerivedData','.gradle',
+                     'out','arm64-apple-macosx','x86_64-apple-macosx','Intermediates.noindex',
                      'iOS DeviceSupport','watchOS DeviceSupport','tvOS DeviceSupport','avd','platforms',
                      'system-images','ndk','build-tools','.colima','com.docker.docker','group.com.docker',
                      'ms-playwright','ms-playwright-mcp') OR name GLOB '*.sdk' OR name GLOB 'AndroidStudio*'
@@ -356,13 +358,27 @@ struct CleanupCatalog {
                 }
                 return nil
             }
+            // Replace a broad match with output rows. Keep the parent in
+            // accepted so checkouts and other siblings cannot enter the plan.
+            var outputs = [String:[(MapEntry,CleanupKind,Int64)]]()
+            for hit in hits {
+                guard let output = BuildOutput(hit.0.path) else { continue }
+                let parent = parentDir(hit.0.path)
+                if output == .xcode {
+                    if let container = ancestor(parent, matches:{ ["build","DerivedData"].contains(baseName($0)) }) {
+                        outputs[container,default:[]].append(hit)
+                    }
+                } else { outputs[parent,default:[]].append(hit) }
+            }
             for (entry, type, files) in hits.sorted(by: { $0.0.path.utf8.count < $1.0.path.utf8.count }) {
                 if cancelled() { throw CancellationError() }
                 guard ancestor(entry.path, matches: accepted.contains) == nil,
                       !entry.path.contains("/.git/"), !entry.path.contains("/.Trash/") else { continue }
                 accepted.insert(entry.path)
-                let project = ancestor(parentDir(entry.path)) { roots[$0] != nil }
-                items.append(CleanupItem(entry:entry, category:type, project:project, files:files))
+                for (child, category, count) in outputs[entry.path] ?? [(entry,type,files)] {
+                    let project = ancestor(parentDir(child.path)) { roots[$0] != nil }
+                    items.append(CleanupItem(entry:child, category:category, project:project, files:count))
+                }
             }
             var projects = [CleanupProject]()
             for (path, record) in roots {

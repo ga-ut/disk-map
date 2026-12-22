@@ -82,6 +82,7 @@ struct CleanupReview {
             var s = stat()
             return lstat(joinPath(parent, name), &s) == 0 && s.st_mode & S_IFMT == S_IFREG
         }
+        if let output = BuildOutput(item.id) { return output.verifies(item) }
         switch item.category {
         case .swift: return file("Package.swift")
         case .packages, .web: return file("package.json")
@@ -141,7 +142,8 @@ struct CleanupReview {
             var buffer = Data(directory.utf8)
             for file in files {
                 if file.name == ".git" || file.device != live.st_dev { protected = true; return }
-                if automatic && BatchEvidence.sensitive(file.name) { automatic = false }
+                if automatic && BatchEvidence.sensitive(file.name) &&
+                    !BatchEvidence.packageConfig(item,directory:directory,file:file) { automatic = false }
                 latest = max(latest, Int(file.mtime))
                 count += 1
                 if count > 500_000 { tooLarge = true; return }
@@ -169,7 +171,11 @@ struct CleanupReview {
             return Self(assessment:.init(risk:.review,reason:"최근 24시간 이내에 변경된 파일이나 폴더가 있습니다."),modified:modified)
         }
         if batch && !automatic { return result(.protected,"별도로 검토할 설정이나 데이터가 있습니다.") }
-        return Self(assessment:first, permit: CleanupPermit(item:item, signature:Data(digest.finalize())),
+        let assessment: CleanupAssessment
+        if !automatic && item.category == .packages {
+            assessment = .init(risk:.candidate,reason:"설치 기록과 잠금 파일이 일치하는지 또는 별도로 보관할 설정과 데이터가 있는지 확인하세요.")
+        } else { assessment = first }
+        return Self(assessment:assessment, permit: CleanupPermit(item:item, signature:Data(digest.finalize())),
                     modified:modified,batchEligible:automatic)
     }
 }
