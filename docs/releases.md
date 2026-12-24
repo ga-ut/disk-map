@@ -6,7 +6,7 @@
 두 파일이 있는 폴더에서 버전에 맞게 다음 명령을 실행합니다. 자동화 도입 후 배포된 버전은 GitHub CLI로 빌드 출처도 확인할 수 있습니다.
 
 ```sh
-file=Gaut-Disk-Map-0.11.1-macOS-arm64.zip
+file=Gaut-Disk-Map-0.12.0-macOS-arm64.zip
 shasum -a 256 -c "$file.sha256"
 gh attestation verify "$file" --repo ga-ut/disk-map --signer-workflow ga-ut/disk-map/.github/workflows/release.yml
 ```
@@ -20,8 +20,8 @@ gh attestation verify "$file" --repo ga-ut/disk-map --signer-workflow ga-ut/disk
 
 ```sh
 git fetch origin main
-git tag v0.11.1 origin/main
-git push origin refs/tags/v0.11.1
+git tag v0.12.0 origin/main
+git push origin refs/tags/v0.12.0
 ```
 
 3. [Actions](https://github.com/ga-ut/disk-map/actions)에서 요청과 배포 두 실행을 확인합니다. 배포가 끝날 때까지 `main`을 변경하지 마세요. 버전은 `vMAJOR.MINOR.PATCH` 형식이며 각 값의 상한은 9999, 99, 99입니다. 선행 0과 시험판 접미사는 허용하지 않습니다. 앱 빌드 번호는 `major × 10000 + minor × 100 + patch`입니다.
